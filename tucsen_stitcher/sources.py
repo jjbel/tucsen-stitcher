@@ -11,13 +11,19 @@ import numpy as np
 class CameraSource:
     """Grabs frames from TUCam on a thread; `latest()` returns the newest (frame, index)."""
 
-    def __init__(self, exposure_ms=20.0, gain=None, rgb=True, dll_dir=None, keep_settings=False, mirror=True):
+    def __init__(self, exposure_ms=20.0, gain=None, rgb=True, dll_dir=None, keep_settings=False, mirror=True,
+                 bits=16, level=200.0):
+        """bits: 16 gives real 16-bit data (8-bit spans only ~4 levels across the vignette on a faint
+        sample -> visible contour rings when contrast-boosted) at ~21 fps instead of ~41.
+        level: after auto exposure, raise/lower exposure so the 99.5th percentile is ~level/255."""
         self.mirror = mirror  # the microscope optics mirror the image; flip so text reads correctly
-        from .tucam import TUCam, TUIDP_GLOBALGAIN
+        from .tucam import TUCam, TUIDP_GLOBALGAIN, TUIDC_BITOFDEPTH
 
         self._gain_id = TUIDP_GLOBALGAIN
         self.cam = TUCam(dll_dir=dll_dir)
         self.rgb = rgb
+        self.bits = 16 if bits >= 16 else 8
+        self.cam.set_capa(TUIDC_BITOFDEPTH, self.bits)
         if not keep_settings:
             if gain is not None:
                 self.cam.set_prop(TUIDP_GLOBALGAIN, gain)
@@ -44,17 +50,38 @@ class CameraSource:
 
             _log.info(f"auto white balance was {wb} -> locked (0)")
         if not keep_settings and not exposure_ms:
-            e = self.cam.exposure_ms
-            self.cam.exposure_ms = min(e, 30.0) if e else 20.0
             from .log import log
 
-            log.info(f"camera {first.shape[1]}x{first.shape[0]}: auto exposure settled at {e:.2f} ms -> locked at "
-                     f"{self.cam.exposure_ms:.2f} ms")
+            e = self.cam.exposure_ms or 20.0
+            self.cam.exposure_ms = min(e, 30.0)
+            # Auto exposure aims for ~1/3 of full scale. Use more of the range (more levels across a
+            # faint pattern, better SNR): scale exposure so the brightest pixels sit at ~level.
+            for _ in range(3):
+                img = None
+                for _ in range(4):  # let the new exposure take effect
+                    r = self.cam.read(3000)
+                    if r is not None:
+                        img = r
+                if img is None or level <= 0:
+                    break
+                full = 65535.0 if img.dtype == np.uint16 else 255.0
+                p = float(np.percentile(img[::8, ::8].max(axis=-1) if img.ndim == 3 else img[::8, ::8], 99.5)) / full * 255
+                if p < 1:
+                    break
+                f = level / p
+                if abs(f - 1) < 0.05:
+                    break
+                self.cam.exposure_ms = float(np.clip(self.cam.exposure_ms * f, 0.02, 30.0))
+            log.info(f"camera {first.shape[1]}x{first.shape[0]} {self.bits}-bit: auto exposure {e:.2f} ms -> locked at "
+                     f"{self.cam.exposure_ms:.2f} ms (brightest ~{level:.0f}/255)")
+            for _ in range(3):
+                img = self.cam.read(3000)
+                if img is not None:
+                    first = img
         self._frame, self._idx = self._fix(first), 1
         self.shape = self._frame.shape
-        self._raw, self._raw_idx = None, 1
+        self._consumed = True
         self._lock = threading.Lock()
-        self._conv_lock = threading.Lock()
         self._stop = False
         self.fps = 0.0
         self._t = threading.Thread(target=self._run, daemon=True)
@@ -64,17 +91,16 @@ class CameraSource:
         """SDK buffer (RGB, mirrored) -> new contiguous BGR array. Two OpenCV passes, which release the
         GIL; the earlier numpy version (copy + [..., ::-1] + flip + ascontiguousarray) made the camera
         thread the bottleneck (~12 fps instead of ~39)."""
-        if img.dtype == np.uint16:
-            img = (img >> 8).astype(np.uint8)
-        if img.ndim == 2:
-            out = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-        elif self.rgb:
-            out = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
-        else:
-            out = img.copy()
         if self.mirror:
-            out = cv2.flip(out, 1)
-        return out
+            out = cv2.flip(img, 1)  # new array
+            if out.ndim == 2:
+                return cv2.cvtColor(out, cv2.COLOR_GRAY2BGR)
+            if self.rgb:
+                cv2.cvtColor(out, cv2.COLOR_RGB2BGR, dst=out)  # in place
+            return out
+        if img.ndim == 2:
+            return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        return cv2.cvtColor(img, cv2.COLOR_RGB2BGR) if self.rgb else img.copy()
 
     def _run(self):
         t0, n = time.time(), 0
@@ -82,25 +108,22 @@ class CameraSource:
             img = self.cam.read(1000, copy=False)
             if img is None:
                 continue
-            # Colour swap + mirror happen lazily in latest(). Only copy a frame once the previous one
-            # was consumed: copying every frame at 30+ fps (18 MB each) starved the tracking thread.
-            if self._raw is not None and self._raw_idx != self._idx:
-                n += 1
-                continue
-            raw = img.copy()
-            with self._lock:
-                self._raw, self._raw_idx = raw, self._raw_idx + 1
             n += 1
+            # Convert (RGB->BGR + mirror, straight from the SDK buffer, no extra copy) only once the
+            # previous frame was taken, and do it here so it overlaps with tracking. Converting every
+            # frame starved the tracker; converting lazily in latest() put ~25 ms (16-bit) on it.
+            if not self._consumed:
+                continue
+            frame = self._fix(img)
+            with self._lock:
+                self._frame, self._idx, self._consumed = frame, self._idx + 1, False
             if time.time() - t0 > 1.0:
                 self.fps = n / (time.time() - t0)
                 t0, n = time.time(), 0
 
     def latest(self):
-        with self._conv_lock:  # tracking and UI threads both call this; convert each frame once
-            with self._lock:
-                raw, ridx = self._raw, self._raw_idx
-            if raw is not None and ridx != self._idx:
-                self._frame, self._idx = self._fix(raw), ridx
+        with self._lock:
+            self._consumed = True
             return self._frame, self._idx
 
     # camera controls

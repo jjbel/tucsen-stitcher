@@ -52,6 +52,18 @@ class Stitcher:
                 self.cflat.set_calibrated(np.load(self._flat_cal))
                 stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(self._flat_cal)))
                 log.info(f"flat-field: using calibration from {stamp} (press L over empty wafer to redo)")
+                # The camera's 8-bit output is gamma/contrast processed, 16-bit is not: a flat from
+                # one mode leaves a visible vignette in the other.
+                info = {}
+                jp = self._flat_cal[:-4] + ".json"
+                if os.path.exists(jp):
+                    import json
+
+                    info = json.load(open(jp))
+                cal_bits = info.get("bits", 8)
+                if args.source == "camera" and cal_bits != args.bits:
+                    log.warning(f"flat-field was calibrated in {cal_bits}-bit mode, camera is in {args.bits}-bit: "
+                                f"press L over empty wafer to recalibrate")
             except Exception:
                 log.exception("could not load flat_calibrated.npy")
         elif self.cflat.load(self._flat_latest):
@@ -153,6 +165,7 @@ class Stitcher:
         # one downscale per frame, shared by tracking and flat-field learning (full-frame resizes
         # were a big part of the per-frame cost)
         small = self.tracker.pre.small_colour(frame)
+        self.last_small = small  # the UI displays this (saves it converting/resizing full frames itself)
         if self.cal is not None:
             self._calibrate_step(small)
         if not self.active:
@@ -185,7 +198,7 @@ class Stitcher:
         cv2.accumulate(frame, h["acc"])
         h["n"] += 1
         if h["n"] >= self.args.avg:
-            avg = h["acc"] / h["n"]
+            avg = h["acc"] * ((1.0 / 256.0 if frame.dtype == np.uint16 else 1.0) / h["n"])  # 0..255 scale
             self.hold = None
             self.capture(avg, cell, n_avg=h["n"])
 
@@ -211,6 +224,11 @@ class Stitcher:
             try:
                 os.makedirs(self.args.out, exist_ok=True)
                 np.save(self._flat_cal, f)
+                import json
+
+                with open(self._flat_cal[:-4] + ".json", "w") as fh:
+                    json.dump(dict(bits=self.args.bits if self.args.source == "camera" else 8,
+                                   time=time.strftime("%Y-%m-%d %H:%M:%S")), fh)
                 v = f / f.max()
                 cv2.imwrite(os.path.join(self.args.out, "flat_calibrated.png"),
                             np.clip(v / v.reshape(-1, 3).max(0) * 255, 0, 255).astype(np.uint8))
@@ -236,7 +254,12 @@ class Stitcher:
                    abs_psr=float(self.tracker.last_abs_psr), n_avg=int(n_avg))
         if cell is None:
             self.extra += 1
-        if frame.dtype != np.uint8:
+        if frame.dtype == np.uint16:  # raw 16-bit camera frame: save as is
+            rec["bits"] = 16
+            self.writer.add_tile(frame, rec)
+            frame = (frame >> 8).astype(np.uint8)
+            rec = self.writer.meta["tiles"][-1]
+        elif frame.dtype != np.uint8:  # float average on a 0..255 scale: keep the fractional part
             rec["bits"] = 16
             self.writer.add_tile(np.clip(frame * 256.0 + 0.5, 0, 65535).astype(np.uint16), rec)
             frame = np.clip(frame + 0.5, 0, 255).astype(np.uint8)
@@ -405,30 +428,52 @@ class UI:
             ord("q"): "quit", 27: "quit"}
 
     def boost(self, img):
-        """Display-only contrast stretch (per channel, 0.5-99.5 percentile of the live frame)."""
+        """Display-only contrast stretch (per channel, 0.5-99.5 percentile of the flat-corrected live
+        frame). Works in float, so averaged / 16-bit data keeps its sub-level precision (an 8-bit LUT
+        re-quantised it into contour bands). Returns uint8."""
         if not self.stretch:
-            return img
+            return img if img.dtype == np.uint8 else np.clip(img + 0.5, 0, 255).astype(np.uint8)
         self._lut_n += 1
         if self.lut is None or self._lut_n % 15 == 0:
-            s = cv2.resize(self.small_frame(), (256, 171), interpolation=cv2.INTER_AREA).reshape(-1, 3)
-            lut = np.zeros((256, 1, 3), np.uint8)
-            x = np.arange(256, dtype=np.float32)
-            for c in range(3):
-                lo, hi = np.percentile(s[:, c], [0.5, 99.5])
-                hi = max(hi, lo + 4)
-                lut[:, 0, c] = np.clip((x - lo) / (hi - lo) * 255, 0, 255).astype(np.uint8)
-            self.lut = lut
-        return cv2.LUT(img, self.lut)
+            s = apply_flat(cv2.resize(self.small_frame(), (256, 171), interpolation=cv2.INTER_AREA),
+                           self.st.cflat.flat()).reshape(-1, 3)
+            lo = np.percentile(s, 0.5, axis=0).astype(np.float32)
+            hi = np.percentile(s, 99.5, axis=0).astype(np.float32)
+            k = 255.0 / np.maximum(hi - lo, 1.0)
+            x = np.arange(256, dtype=np.float32)[:, None]
+            lut8 = np.clip((x - lo) * k + 0.5, 0, 255).astype(np.uint8).reshape(256, 1, 3)
+            self.lut = (lo, k, lut8)
+        lo, k, lut8 = self.lut
+        if img.dtype == np.uint8:  # stitch view: 8-bit anyway, a LUT is much cheaper than float math
+            return cv2.LUT(img, lut8)
+        out = (img - lo) * k  # live view: float, keeps the averaged/16-bit precision
+        return np.clip(out + 0.5, 0, 255).astype(np.uint8)
 
     def small_frame(self):
-        """One shared ~1/4-size copy of the current frame for all display paths (full-frame resizes
-        were a large part of the render time)."""
-        if getattr(self, "_sf_id", None) != id(self.frame):
-            f = self.frame
+        """One shared ~1/4-size float32 copy (0..255 scale) of the current frame for all display paths.
+        While the stage is still, it's a running average of the last frames: with the contrast boost
+        on a faint sample, single frames show noise and (in 8-bit) quantization contours."""
+        src = getattr(self.st, "last_small", None)  # tracking-size frame from the worker
+        if src is None:
+            src = self.frame
+        if getattr(self, "_sf_id", None) != id(src):
+            f = src
             w = min(f.shape[1], 768)  # 3072/4: integer factor -> fast INTER_AREA path
-            self._sf = cv2.resize(f, (w, int(round(f.shape[0] * w / f.shape[1]))), interpolation=cv2.INTER_AREA)
-            self._sf_id = id(self.frame)
+            s = f if f.shape[1] == w else cv2.resize(f, (w, int(round(f.shape[0] * w / f.shape[1]))),
+                                                     interpolation=cv2.INTER_AREA)
+            s = s.astype(np.float32) * (1.0 / 256.0 if s.dtype == np.uint16 else 1.0)
+            still = not getattr(self.st.tracker.pre, "moving", True)
+            if self.args.live_avg > 1 and still and getattr(self, "_sf", None) is not None \
+                    and self._sf.shape == s.shape:
+                self._sf_n = min(self._sf_n + 1, self.args.live_avg)
+                cv2.accumulateWeighted(s, self._sf, 1.0 / self._sf_n)
+            else:
+                self._sf, self._sf_n = s, 1
+            self._sf_id = id(src)
         return self._sf
+
+    def small_u8(self):
+        return np.clip(self.small_frame() + 0.5, 0, 255).astype(np.uint8)
 
     def on_mouse(self, ev, x, y, flags, param):
         if ev != cv2.EVENT_LBUTTONDOWN:
@@ -566,7 +611,7 @@ class UI:
         fx, fy = int((pos[0] - bx0) * s), int((pos[1] - by0) * s)
         fw, fh = int(st.fw * s), int(st.fh * s)
         if fw > 2 and fh > 2:
-            live = apply_flat(cv2.resize(self.small_frame(), (fw, fh), interpolation=cv2.INTER_AREA), st.cflat.flat())
+            live = apply_flat(cv2.resize(self.small_u8(), (fw, fh), interpolation=cv2.INTER_AREA), st.cflat.flat())
             ax0, ay0, ax1, ay1 = max(0, fx), max(0, fy), min(vw, fx + fw), min(vh, fy + fh)
             if ax1 > ax0 and ay1 > ay0:
                 roi = view[ay0:ay1, ax0:ax1]
@@ -655,9 +700,9 @@ class UI:
         t0, n = time.time(), 0
         self.worker.start()
         while not self.quit:
-            if self.live_src:
-                self.frame = self.src.latest()[0]
-            elif self.worker.frame is not None:
+            # Display what the tracker just processed (its downscaled copy, via small_frame): the UI
+            # converting and resizing full 16-bit frames itself halved both loops' rates.
+            if self.worker.frame is not None:
                 self.frame = self.worker.frame
             img = self.render()
             cv2.imshow(self.win, img)
@@ -772,6 +817,11 @@ def parse_args(argv=None):
     p.add_argument("--exposure", type=float, default=None,
                    help="camera exposure, ms (default: auto-expose at launch, then lock; keep < ~30 for tracking)")
     p.add_argument("--no-mirror", action="store_true", help="don't flip the camera image left-right")
+    p.add_argument("--bits", type=int, choices=[8, 16], default=16,
+                   help="camera bit depth: 16 = no quantization bands on faint samples (~21 fps), 8 = ~41 fps")
+    p.add_argument("--level", type=float, default=200,
+                   help="after auto exposure, set exposure so the brightest pixels are ~this /255 (0 = keep AE)")
+    p.add_argument("--live-avg", type=int, default=8, help="average up to N live frames while the stage is still")
     p.add_argument("--green", action="store_true", help="track on the green channel instead of the max-contrast colour mix")
     p.add_argument("--no-flat", action="store_true", help="disable the tracker's flat-field (vignetting) learning")
     p.add_argument("--no-stretch", action="store_true", help="start with display contrast boost off (toggle: C)")
@@ -868,7 +918,8 @@ def main(argv=None):
         splash(args, "Opening camera and settling exposure...")
         try:
             src = CameraSource(exposure_ms=args.exposure, gain=args.gain, rgb=not args.bgr, dll_dir=args.dll_dir,
-                               keep_settings=args.keep_settings, mirror=not args.no_mirror)
+                               keep_settings=args.keep_settings, mirror=not args.no_mirror, bits=args.bits,
+                               level=args.level)
         except Exception as e:
             log.exception("camera open failed")
             cv2.destroyAllWindows()

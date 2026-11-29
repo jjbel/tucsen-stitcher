@@ -43,6 +43,23 @@ for whoever works on the code next. **Keep it up to date** (pitfalls, decisions,
 - Property IDs used: TUIDP_GLOBALGAIN=0, TUIDP_EXPOSURETM=1 (ms). Capa: RESOLUTION=0,
   ATEXPOSURE=3, ATWBALANCE=6.
 
+## Bit depth, exposure, quantization (v0.4)
+
+- "Bands"/concentric rings in the contrast-boosted live view of an empty patch, even after flat
+  calibration, were **8-bit quantization contours**, not optics: at AE's ~80/255 the whole vignette
+  spans ~4 DN, a single 8-bit 200x200 patch had 23 distinct values (16-frame average: 159).
+- Fixes: camera **16-bit mode** (`TUIDC_BITOFDEPTH=16`, real 16-bit data, all values used; ~21 fps
+  raw vs ~41 at 8-bit), exposure raised after AE so p99.5 of the brightest channel is ~200/255
+  (`--level`), live view averaged while still (`--live-avg 8`), display stretch in float (an 8-bit
+  LUT re-quantised the average), stitch view keeps a LUT (it's 8-bit anyway, float was too slow).
+- 8-bit output is gamma/contrast processed by the camera, 16-bit isn't: a flat calibrated in one mode
+  leaves a smooth vignette in the other. `flat_calibrated.json` records the mode; mismatch -> warning.
+- Pipeline: frames stay uint16; tracking-size copies are float32 on a 0..255 scale (thresholds in
+  8-bit units); raw tiles saved as 16-bit PNG; the UI displays the worker's downscaled copy (the UI
+  converting full 16-bit frames itself halved both loops). Conversion (flip + in-place RGB->BGR) is in
+  the camera thread, only after the previous frame was taken.
+- Measured, 16-bit, maximised 1920x1017: camera/tracking ~12 fps (64 ms), UI ~13 fps. 8-bit: 15.5.
+
 ## Tracking (tracker.py) — what matters and what failed
 
 - Periodic pads -> phase correlation has one peak per lattice translation. Global max picks the

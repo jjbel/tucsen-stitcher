@@ -98,10 +98,15 @@ class Preproc:
         return self.weights, float(np.sqrt(vals[-1] / max(vals[0], 1e-6)))
 
     def small_colour(self, frame):
-        """Frame at tracking size (no-op if it already is): callers downscale once per frame and share it."""
+        """Frame at tracking size (no-op if it already is): callers downscale once per frame and share it.
+        16-bit frames come back as float32 on a 0..255 scale (keeps the extra precision; all thresholds
+        stay in 8-bit units)."""
         if frame.shape[1] == self.size[0] and frame.shape[0] == self.size[1]:
             return frame
-        return cv2.resize(frame, self.size, interpolation=cv2.INTER_AREA)
+        small = cv2.resize(frame, self.size, interpolation=cv2.INTER_AREA)
+        if small.dtype == np.uint16:
+            small = small.astype(np.float32) * (1.0 / 256.0)
+        return small
 
     def gray_small(self, frame):
         if frame.ndim == 3:

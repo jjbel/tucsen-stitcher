@@ -32,6 +32,7 @@ TUIDP_EXPOSURETM = 0x01
 
 # TUCAM_IDCAPA
 TUIDC_RESOLUTION = 0x00
+TUIDC_BITOFDEPTH = 0x02  # 8 or 16 on this camera (16 = real 16-bit data, ~half the frame rate)
 TUIDC_ATEXPOSURE = 0x03
 TUIDC_ATWBALANCE = 0x06
 

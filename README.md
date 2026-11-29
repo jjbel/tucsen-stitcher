@@ -54,8 +54,14 @@ To pin it to the taskbar, right-click the shortcut and choose **Pin to taskbar**
 
 A warning appears when a session's tiles exceed 4 GB (`--warn-gb`).
 
-Useful options: `--overlap 0.3`, `--avg 16`, `--exposure <ms>` (default: auto once, then locked),
-`--no-mirror`, `--bgr`, `--out DIR`, `--ui-fps 15`. See `python -m tucsen_stitcher --help`.
+Useful options: `--overlap 0.3`, `--avg 16`, `--bits 16|8`, `--level 200`, `--live-avg 8`,
+`--exposure <ms>`, `--no-mirror`, `--bgr`, `--out DIR`, `--ui-fps 15`.
+See `python -m tucsen_stitcher --help`.
+
+**Faint samples:** the camera runs in 16-bit mode by default. In 8-bit mode, a faint pattern spans
+only a few brightness levels, and the contrast boost turns them into contour bands. After
+auto-exposure the exposure is raised so the brightest pixels sit near 200/255. The live view is
+averaged while the stage is still. Calibrate the flat-field (**L**) in the same bit depth you scan in.
 
 Camera, tracking and drawing run on separate threads. On an i5-7500 that gives a 39 fps camera
 and 14 fps tracking and display; the status line shows the live rates. The safe stage speed is
