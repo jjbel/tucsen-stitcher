@@ -67,6 +67,10 @@ Camera, tracking and drawing run on separate threads. On an i5-7500 that gives a
 and 14 fps tracking and display; the status line shows the live rates. The safe stage speed is
 about 0.4 × the pattern pitch per tracked frame (≈1200 px/s for a 210 px pitch).
 
+**Capture2.4 stuck on loading?** The camera keeps settings after a program exits. tucsen-stitcher
+restores the original ones when it closes. After a crash, close Capture and run
+`python -m tucsen_stitcher.tucam --reset`, then start Capture again.
+
 ## How it avoids row slips
 
 Each frame's motion is searched only within 0.4 × the pattern pitch of the predicted motion, so a

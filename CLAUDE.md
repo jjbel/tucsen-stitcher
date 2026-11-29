@@ -41,7 +41,11 @@ for whoever works on the code next. **Keep it up to date** (pitfalls, decisions,
 - **Auto white balance** (`TUIDC_ATWBALANCE`, value 2 = continuous) was on: it changed colour
   tile-to-tile -> banding. We now lock it (0) at start; W does one-push then locks again.
 - Property IDs used: TUIDP_GLOBALGAIN=0, TUIDP_EXPOSURETM=1 (ms). Capa: RESOLUTION=0,
-  ATEXPOSURE=3, ATWBALANCE=6.
+  BITOFDEPTH=2, ATEXPOSURE=3, ATWBALANCE=6.
+- **Settings persist in the camera after we exit.** After a 16-bit session, Capture2.4 hung on
+  "loading" (camera left in 16-bit, AWB off). CameraSource now restores bit depth / AWB / AE in
+  close(). If it happens again (e.g. after a crash): close Capture, run
+  `python -m tucsen_stitcher.tucam --reset` (8-bit, AWB 2, AE 1), then start Capture.
 
 ## Bit depth, exposure, quantization (v0.4)
 

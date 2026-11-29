@@ -248,9 +248,27 @@ class TUCam:
         self.close()
 
 
+def reset_for_capture():
+    """Put the camera back into the modes Capture2.4 starts with (8-bit, continuous auto white
+    balance, auto exposure). Run with Capture closed:  python -m tucsen_stitcher.tucam --reset"""
+    cam = TUCam()
+    print("before: bits", cam.get_capa(TUIDC_BITOFDEPTH), "AWB", cam.get_capa(TUIDC_ATWBALANCE),
+          "AE", cam.get_capa(TUIDC_ATEXPOSURE))
+    cam.set_capa(TUIDC_BITOFDEPTH, 8)
+    cam.set_capa(TUIDC_ATWBALANCE, 2)
+    cam.set_capa(TUIDC_ATEXPOSURE, 1)
+    print("after:  bits", cam.get_capa(TUIDC_BITOFDEPTH), "AWB", cam.get_capa(TUIDC_ATWBALANCE),
+          "AE", cam.get_capa(TUIDC_ATEXPOSURE))
+    cam.close()
+
+
 if __name__ == "__main__":
+    import sys
     import time
 
+    if "--reset" in sys.argv:
+        reset_for_capture()
+        raise SystemExit
     with TUCam() as cam:
         print("model:", cam.model())
         print("exposure range:", cam.prop_range(TUIDP_EXPOSURETM), "current:", cam.exposure_ms)

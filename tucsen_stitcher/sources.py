@@ -22,6 +22,11 @@ class CameraSource:
         self._gain_id = TUIDP_GLOBALGAIN
         self.cam = TUCam(dll_dir=dll_dir)
         self.rgb = rgb
+        # Settings we change persist in the camera after we exit: left in 16-bit mode with auto
+        # white balance off, Capture2.4 hung on "loading". Remember them and restore in close().
+        from .tucam import TUIDC_ATEXPOSURE, TUIDC_ATWBALANCE
+
+        self._restore = {cid: self.cam.get_capa(cid) for cid in (TUIDC_BITOFDEPTH, TUIDC_ATWBALANCE, TUIDC_ATEXPOSURE)}
         self.bits = 16 if bits >= 16 else 8
         self.cam.set_capa(TUIDC_BITOFDEPTH, self.bits)
         if not keep_settings:
@@ -153,6 +158,10 @@ class CameraSource:
     def close(self):
         self._stop = True
         self._t.join(timeout=3)
+        self.cam.stop()
+        for cid, val in getattr(self, "_restore", {}).items():  # leave the camera as Capture expects it
+            if val is not None:
+                self.cam.set_capa(cid, val)
         self.cam.close()
 
 
