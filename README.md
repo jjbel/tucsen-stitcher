@@ -45,7 +45,21 @@ Requires Windows and `TUCam.dll` from your Tucsen-based capture software (by def
 `C:\Program Files\Capture2.0`; override with `--dll-dir`). **Close Capture first**:
 only one program can hold the camera.
 
+### Start Menu / taskbar
+
+```powershell
+python -m tucsen_stitcher.install            # add --desktop for a Desktop shortcut too
+```
+
+This creates a **tucsen-stitcher** Start Menu entry (with icon) that runs the app with
+`pythonw` (no console window). To pin it, right-click the entry and choose **Pin to taskbar**.
+Messages appear in the log panel at the bottom of the window and in
+`<out>\tucsen-stitcher.log`. Errors such as "camera busy" pop up as a dialog.
+`run.cmd` starts it with a console instead, which is useful for debugging.
+
 ## Use
+
+Start it from the Start Menu or taskbar, or run:
 
 ```powershell
 python -m tucsen_stitcher
@@ -57,7 +71,8 @@ python -m tucsen_stitcher
 3. At the end of the first row press **Set row length [R]**. The serpentine path fills
    in: next row, back to the left, and so on.
 4. Follow the dots. Press **R** again on the last row to fix the number of rows.
-5. Press **Stop [S]**. Tiles, `session.json` and `preview.png` are in `scans/<timestamp>/`.
+5. Press **Stop [S]**. Tiles, `session.json` and `preview.png` are in `<out>/<timestamp>/`
+   (default `--out` is `D:\Jai Bellare\tucsen-scans` when drive D: exists, else `scans`).
 6. Build the full-resolution stitch:
 
    ```powershell
@@ -74,6 +89,7 @@ python -m tucsen_stitcher
 | `-` / `=` | gain − / + |
 | A | toggle auto exposure (keep exposure < ~30 ms for tracking) |
 | W | one-push white balance (experimental) |
+| C | display contrast boost on / off (saved tiles are never altered) |
 | `,` / `.` | overlap − / + (before Start) |
 | Q / Esc | quit |
 

@@ -6,6 +6,7 @@ serpentine path (dots at tile centres) and the current field of view.
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sys
 import time
@@ -13,7 +14,9 @@ import time
 import cv2
 import numpy as np
 
+from . import log as logmod
 from .grid import SerpentineGrid
+from .log import log
 from .mosaic import GrowCanvas
 from .storage import SessionWriter
 from .tracker import Tracker
@@ -47,9 +50,8 @@ class Stitcher:
         self.extra = 0
 
     def say(self, text, color=WHITE):
-        print(text)
-        self.messages.append((time.time(), text, color))
-        self.messages = self.messages[-6:]
+        lvl = logging.ERROR if color == RED else logging.WARNING if color == YELLOW else logging.INFO
+        log.log(lvl, text)
 
     # ---- session control ---------------------------------------------
     def start(self, frame, meta=None):
@@ -152,7 +154,8 @@ class Stitcher:
 # UI
 # ---------------------------------------------------------------------------
 class UI:
-    TOOLBAR, STATUS = 44, 84
+    TOOLBAR, INFO, LOG_H = 44, 46, 150
+    STATUS = INFO + LOG_H
 
     def __init__(self, source, args):
         self.src = source
@@ -394,11 +397,25 @@ class UI:
             if w.over_limit():
                 cv2.putText(img, f"WARNING: saves exceed {self.args.warn_gb:g} GB", (self.W - 380, y0 + 40),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, RED, 2, cv2.LINE_AA)
-            if w.errors:
-                cv2.putText(img, "SAVE ERROR: " + w.errors[-1], (8, y0 + 62), cv2.FONT_HERSHEY_SIMPLEX, 0.5, RED, 1)
-        msgs = [m for m in st.messages if time.time() - m[0] < 12][-1:]
-        for t, text, col in msgs:
-            cv2.putText(img, text, (8, y0 + 78), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 1, cv2.LINE_AA)
+            while len(w.errors) > self._errs_logged:
+                log.error("save failed: " + w.errors[self._errs_logged])
+                self._errs_logged += 1
+        self.draw_log(img, y0 + self.INFO)
+
+    _errs_logged = 0
+
+    def draw_log(self, img, y0):
+        """Log panel: newest lines at the bottom; warnings yellow, errors red."""
+        x0, x1, y1 = 4, self.W - 4, self.H - 4
+        cv2.rectangle(img, (x0, y0), (x1, y1), (18, 18, 18), -1)
+        cv2.rectangle(img, (x0, y0), (x1, y1), (60, 60, 60), 1)
+        lh = 17
+        n = max(1, (y1 - y0 - 6) // lh)
+        for i, (t, lvl, text) in enumerate(logmod.lines(n)):
+            col = RED if lvl >= logging.ERROR else YELLOW if lvl >= logging.WARNING else (200, 200, 200)
+            stamp = time.strftime("%H:%M:%S", time.localtime(t))
+            cv2.putText(img, f"{stamp}  {text}"[:220], (x0 + 6, y0 + 14 + i * lh), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.45, col, 1, cv2.LINE_AA)
 
     def render(self):
         img = np.full((self.H, self.W, 3), 30, np.uint8)
@@ -422,6 +439,9 @@ class UI:
                 last_idx = idx
             img = self.render()
             cv2.imshow(self.win, img)
+            if not getattr(self, "_icon_set", False):
+                self._icon_set = True
+                set_window_icon(self.win)
             try:
                 _, _, ww, wh = cv2.getWindowImageRect(self.win)
                 if ww > 0 and wh > 0:
@@ -516,7 +536,8 @@ def parse_args(argv=None):
     p.add_argument("--rows", type=int, default=3, help="autopilot: rows")
     p.add_argument("--max-frames", type=int, default=4000)
     p.add_argument("--warmup", type=int, default=80, help="autopilot: frames of wandering before Start")
-    p.add_argument("--out", default="scans", help="folder for saved sessions")
+    p.add_argument("--out", default=r"D:\Jai Bellare\tucsen-scans" if os.path.isdir("D:\\") else "scans",
+                   help="folder for saved sessions (and tucsen-stitcher.log)")
     p.add_argument("--overlap", type=float, default=0.3, help="tile overlap fraction (grid density)")
     p.add_argument("--rows-up", action="store_true", help="serpentine rows go up instead of down")
     p.add_argument("--exposure", type=float, default=None,
@@ -535,12 +556,45 @@ def parse_args(argv=None):
     p.add_argument("--max-speed", type=float, default=800, help="only capture below this speed, full px/s")
     p.add_argument("--preview-scale", type=float, default=0.12, help="scale of the on-screen stitch")
     p.add_argument("--warn-gb", type=float, default=4.0, help="warn when a session's saved tiles exceed this")
-    p.add_argument("--window", default="1600x900")
+    p.add_argument("--window", default="1600x960")
     return p.parse_args(argv)
+
+
+ICON = os.path.join(os.path.dirname(__file__), "icon.ico")
+
+
+def set_window_icon(title):
+    """Give the OpenCV window (and its taskbar button) the app icon."""
+    try:
+        import ctypes
+
+        u = ctypes.windll.user32
+        hwnd = u.FindWindowW(None, title)
+        if not hwnd or not os.path.exists(ICON):
+            return
+        for size, which in ((16, 0), (32, 1)):  # ICON_SMALL, ICON_BIG
+            h = u.LoadImageW(None, ICON, 1, size, size, 0x10)  # IMAGE_ICON, LR_LOADFROMFILE
+            if h:
+                u.SendMessageW(hwnd, 0x80, which, h)  # WM_SETICON
+    except Exception:
+        pass
+
+
+def splash(args, text):
+    w, h = (int(v) for v in args.window.lower().split("x"))
+    img = np.full((h, w, 3), 30, np.uint8)
+    cv2.putText(img, "tucsen-stitcher", (40, h // 2 - 30), cv2.FONT_HERSHEY_SIMPLEX, 1.6, WHITE, 2, cv2.LINE_AA)
+    cv2.putText(img, text, (44, h // 2 + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.8, GREY, 1, cv2.LINE_AA)
+    cv2.namedWindow("tucsen-stitcher", cv2.WINDOW_NORMAL)
+    cv2.resizeWindow("tucsen-stitcher", w, h)
+    cv2.imshow("tucsen-stitcher", img)
+    cv2.waitKey(1)
+    set_window_icon("tucsen-stitcher")
 
 
 def main(argv=None):
     args = parse_args(argv)
+    logmod.setup(os.path.abspath(args.out))
     if args.source == "sim":
         from .sources import SimSource
 
@@ -554,8 +608,16 @@ def main(argv=None):
     else:
         from .sources import CameraSource
 
-        src = CameraSource(exposure_ms=args.exposure, gain=args.gain, rgb=not args.bgr, dll_dir=args.dll_dir,
-                           keep_settings=args.keep_settings)
+        splash(args, "Opening camera and settling exposure...")
+        try:
+            src = CameraSource(exposure_ms=args.exposure, gain=args.gain, rgb=not args.bgr, dll_dir=args.dll_dir,
+                               keep_settings=args.keep_settings)
+        except Exception as e:
+            log.exception("camera open failed")
+            cv2.destroyAllWindows()
+            logmod.error_box(f"Could not open the camera:\n\n{e}\n\nClose Capture2.4 (only one program can use the "
+                             f"camera at a time), check the USB cable, then start tucsen-stitcher again.")
+            return
     try:
         UI(src, args).run()
     finally:

@@ -81,7 +81,9 @@ class SessionWriter:
                     self.pending -= 1
                 if self.over_limit() and not getattr(self, "_warned", False):
                     self._warned = True
-                    print(f"WARNING: session saves exceed {self.warn_bytes / 1024 ** 3:.1f} GB ({self.dir})")
+                    from .log import log
+
+                    log.warning(f"Session saves exceed {self.warn_bytes / 1024 ** 3:.1f} GB ({self.dir})")
                 self.save_meta()
             except Exception as e:  # keep going, report in UI
                 with self._lock:

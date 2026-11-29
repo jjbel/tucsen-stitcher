@@ -35,7 +35,10 @@ class CameraSource:
         if not keep_settings and not exposure_ms:
             e = self.cam.exposure_ms
             self.cam.exposure_ms = min(e, 30.0) if e else 20.0
-            print(f"auto exposure settled at {e:.2f} ms -> locked at {self.cam.exposure_ms:.2f} ms")
+            from .log import log
+
+            log.info(f"camera {first.shape[1]}x{first.shape[0]}: auto exposure settled at {e:.2f} ms -> locked at "
+                     f"{self.cam.exposure_ms:.2f} ms")
         self.shape = first.shape
         self._frame, self._idx = self._fix(first), 1
         self._lock = threading.Lock()
