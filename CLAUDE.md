@@ -42,10 +42,12 @@ for whoever works on the code next. **Keep it up to date** (pitfalls, decisions,
   tile-to-tile -> banding. We now lock it (0) at start; W does one-push then locks again.
 - Property IDs used: TUIDP_GLOBALGAIN=0, TUIDP_EXPOSURETM=1 (ms). Capa: RESOLUTION=0,
   BITOFDEPTH=2, ATEXPOSURE=3, ATWBALANCE=6.
-- **Settings persist in the camera after we exit.** After a 16-bit session, Capture2.4 hung on
-  "loading" (camera left in 16-bit, AWB off). CameraSource now restores bit depth / AWB / AE in
-  close(). If it happens again (e.g. after a crash): close Capture, run
-  `python -m tucsen_stitcher.tucam --reset` (8-bit, AWB 2, AE 1), then start Capture.
+- Capture2.4 once hung on "loading" after 16-bit sessions. I first blamed settings left in the
+  camera; **wrong**: reading them afterwards showed 8-bit / AWB 2 / AE 1 already (they don't seem to
+  persist across close/open). The real state: a hung Capture2.4.exe process stayed alive in the
+  background (no window) while the camera itself opened fine from Python. Fix: end Capture2.4.exe in
+  Task Manager, then start it again. CameraSource still restores bit depth / AWB / AE in close() and
+  `python -m tucsen_stitcher.tucam --reset` exists, as a safeguard.
 
 ## Bit depth, exposure, quantization (v0.4)
 
