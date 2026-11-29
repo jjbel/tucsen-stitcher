@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+scans/
+*.png
+!docs/*.png
+tucam_test.png
+.venv/

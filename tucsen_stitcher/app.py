@@ -1,0 +1,566 @@
+"""tucsen-stitcher: live serpentine stitching for Tucsen microscope cameras.
+
+Left: live camera view. Right: the stitch (captured tiles), the planned
+serpentine path (dots at tile centres) and the current field of view.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+
+import cv2
+import numpy as np
+
+from .grid import SerpentineGrid
+from .mosaic import GrowCanvas
+from .storage import SessionWriter
+from .tracker import Tracker
+
+GREEN, YELLOW, RED, GREY, WHITE, CYAN = (80, 220, 80), (0, 220, 255), (60, 60, 255), (150, 150, 150), (255, 255, 255), (255, 220, 0)
+
+
+class Stitcher:
+    """Everything except drawing: tracking, the grid plan, tile capture and saving."""
+
+    def __init__(self, frame_shape, args):
+        self.args = args
+        self.fh, self.fw = frame_shape[:2]
+        self.tracker = Tracker(frame_shape, track_width=args.track_width, search_radius=args.radius,
+                               min_psr=args.min_psr)
+        if args.no_flat:
+            self.tracker.pre.flat_rate = 0.0
+            self.tracker.pre.observe = lambda *a, **k: None
+        self.preview_scale = args.preview_scale
+        self.active = False
+        self.writer = None
+        self.messages = []  # (time, text, color)
+        self.last_t = time.time()
+        self.speed_pps = 0.0
+        self.new_session()
+
+    def new_session(self):
+        self.grid = SerpentineGrid(self.fw, self.fh, self.args.overlap, row_sign=-1 if self.args.rows_up else 1)
+        self.disp = GrowCanvas(self.preview_scale, channels=3)
+        self.ref = GrowCanvas(self.tracker.s, channels=0, dtype=np.float32)
+        self.extra = 0
+
+    def say(self, text, color=WHITE):
+        print(text)
+        self.messages.append((time.time(), text, color))
+        self.messages = self.messages[-6:]
+
+    # ---- session control ---------------------------------------------
+    def start(self, frame, meta=None):
+        self.new_session()
+        self.tracker.reset()
+        self.tracker.start(frame, colour=not self.args.green)
+        meta = dict(meta or {}, frame_w=self.fw, frame_h=self.fh, overlap=self.grid.overlap,
+                    step_x=self.grid.sx, step_y=self.grid.sy, row_sign=self.grid.row_sign,
+                    pitch_track_px=self.tracker.pitch, track_scale=self.tracker.s,
+                    search_radius_track_px=self.tracker.radius)
+        self.writer = SessionWriter(self.args.out, meta, warn_bytes=self.args.warn_gb * 1024 ** 3)
+        self.active = True
+        p = self.tracker.pitch
+        self.say(f"Started -> {self.writer.dir}")
+        w = self.tracker.pre.weights
+        if w is not None:
+            self.say(f"tracking channel = {w[0]:+.2f} B {w[1]:+.2f} G {w[2]:+.2f} R")
+        self.say(f"pattern pitch ~{p / self.tracker.s:.0f} px, search radius {self.tracker.radius / self.tracker.s:.0f} px"
+                 if p else f"no periodic pattern found, search radius {self.tracker.radius / self.tracker.s:.0f} px")
+        self.capture(frame, (0, 0))
+
+    def stop(self):
+        if not self.active:
+            return
+        self.active = False
+        w = self.writer
+        w.meta["ncols"], w.meta["nrows"] = self.grid.ncols, self.grid.nrows
+        if self.disp.data is not None:
+            b = self.disp.bounds_full()
+            if b:
+                img, _ = self.disp.view(*b)
+                cv2.imwrite(os.path.join(w.dir, "preview.png"), img)
+        self.say(f"Stopping: writing {w.pending} pending tiles...")
+        w.close()
+        self.say(f"Saved {len(w.meta['tiles'])} tiles ({w.bytes / 1024 ** 3:.2f} GB) in {w.dir}", GREEN)
+        self.say(f"Restitch: python -m tucsen_stitcher.restitch \"{w.dir}\"", GREEN)
+
+    def set_row_length(self):
+        if not self.active:
+            return
+        if self.grid.ncols is not None:
+            if self.grid.set_last_row():
+                self.say(f"Last row set: {self.grid.nrows} rows x {self.grid.ncols} cols")
+            return
+        if self.grid.set_row_length():
+            self.say(f"Row length set: {self.grid.ncols} tiles. Follow the dots (serpentine).")
+
+    def flip_rows(self):
+        if self.grid.flip_rows():
+            self.say("Rows now go " + ("down" if self.grid.row_sign > 0 else "up"))
+        else:
+            self.say("Can't flip after starting row 2", RED)
+
+    # ---- per frame ------------------------------------------------------
+    def ref_crop(self, pos, size):
+        tw, th = size
+        img, m = self.ref.crop(pos[0], pos[1], tw, th)
+        if not m.any():
+            return None
+        return img, m.astype(np.float32)
+
+    def process(self, frame):
+        now = time.time()
+        dt = max(1e-3, now - self.last_t)
+        self.last_t = now
+        if not self.active:
+            self.tracker.observe(frame)  # learn flat-field (dust/vignetting) while positioning
+            return
+        self.tracker.update(frame, mosaic_ref=self.ref_crop if self.ref.data is not None else None)
+        self.speed_pps = 0.7 * self.speed_pps + 0.3 * (self.tracker.speed / dt)
+        if self.tracker.state != Tracker.LOCKED or self.tracker.good_count < 2:
+            return
+        tol = self.args.tol * min(self.grid.sx, self.grid.sy)
+        cell = self.grid.nearest_uncaptured(self.tracker.pos, tol)
+        if cell is not None and self.speed_pps <= self.args.max_speed:
+            self.capture(frame, cell)
+
+    def capture(self, frame, cell=None):
+        pos = self.tracker.pos.copy()
+        rec = dict(row=cell[0] if cell else None, col=cell[1] if cell else None,
+                   x=float(pos[0]), y=float(pos[1]), psr=float(self.tracker.last_psr),
+                   abs_psr=float(self.tracker.last_abs_psr))
+        if cell is None:
+            self.extra += 1
+        rec = self.writer.add_tile(frame, rec)
+        if cell is not None:
+            self.grid.captured[cell] = rec
+        ps = self.preview_scale
+        small = cv2.resize(frame, (max(1, int(self.fw * ps)), max(1, int(self.fh * ps))), interpolation=cv2.INTER_AREA)
+        self.disp.paste(small, pos[0], pos[1])
+        pre = self.tracker.pre
+        hp = pre.highpass(pre.corrected(frame))
+        hp /= hp.std() + 1e-6
+        self.ref.paste(hp, pos[0], pos[1])
+        if self.grid.done():
+            self.say("Grid complete. Press S to stop and save.", GREEN)
+
+
+# ---------------------------------------------------------------------------
+# UI
+# ---------------------------------------------------------------------------
+class UI:
+    TOOLBAR, STATUS = 44, 84
+
+    def __init__(self, source, args):
+        self.src = source
+        self.args = args
+        w, h = (int(v) for v in args.window.lower().split("x"))
+        self.W, self.H = w, h
+        frame, _ = source.latest()
+        self.st = Stitcher(frame.shape, args)
+        self.frame = frame
+        self.quit = False
+        self.auto_exp = False
+        self.stretch = not args.no_stretch
+        self.lut = None
+        self._lut_n = 0
+        self.buttons = []
+        self.win = "tucsen-stitcher"
+        cv2.namedWindow(self.win, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(self.win, w, h)
+        cv2.setMouseCallback(self.win, self.on_mouse)
+
+    # actions ---------------------------------------------------------------
+    def act(self, name):
+        st = self.st
+        if name == "start":
+            if st.active:
+                st.stop()
+            else:
+                meta = dict(source=self.args.source, camera=getattr(self.src, "info", lambda: "")())
+                st.start(self.frame, meta)
+        elif name == "row":
+            st.set_row_length()
+        elif name == "flip":
+            st.flip_rows()
+        elif name == "snap":
+            if st.active:
+                st.capture(self.frame, None)
+                st.say("Extra tile captured")
+        elif name == "exp-":
+            self.src.exposure_scale(1 / 1.25)
+        elif name == "exp+":
+            self.src.exposure_scale(1.25)
+        elif name == "gain-":
+            self.src.gain_step(-10)
+        elif name == "gain+":
+            self.src.gain_step(10)
+        elif name == "ae":
+            self.auto_exp = not self.auto_exp
+            self.src.auto_exposure(self.auto_exp)
+            st.say("Auto exposure " + ("ON (keep exposure < ~30 ms for tracking)" if self.auto_exp else "OFF"))
+        elif name == "wb":
+            self.src.white_balance()
+            st.say("One-push white balance requested")
+        elif name == "ov-" or name == "ov+":
+            if st.active:
+                st.say("Overlap can only be changed before Start", RED)
+            else:
+                self.args.overlap = float(np.clip(self.args.overlap + (0.05 if name == "ov+" else -0.05), 0.1, 0.7))
+                st.grid.set_overlap(self.args.overlap)
+                st.say(f"Overlap {self.args.overlap:.2f}")
+        elif name == "stretch":
+            self.stretch = not self.stretch
+        elif name == "quit":
+            self.quit = True
+
+    KEYS = {ord("s"): "start", ord("r"): "row", ord("f"): "flip", ord(" "): "snap", ord("["): "exp-",
+            ord("]"): "exp+", ord("-"): "gain-", ord("="): "gain+", ord("a"): "ae", ord("w"): "wb",
+            ord(","): "ov-", ord("."): "ov+", ord("c"): "stretch", ord("q"): "quit", 27: "quit"}
+
+    def boost(self, img):
+        """Display-only contrast stretch (per channel, 0.5-99.5 percentile of the live frame)."""
+        if not self.stretch:
+            return img
+        self._lut_n += 1
+        if self.lut is None or self._lut_n % 15 == 0:
+            s = cv2.resize(self.frame, (256, 171), interpolation=cv2.INTER_AREA).reshape(-1, 3)
+            lut = np.zeros((256, 1, 3), np.uint8)
+            x = np.arange(256, dtype=np.float32)
+            for c in range(3):
+                lo, hi = np.percentile(s[:, c], [0.5, 99.5])
+                hi = max(hi, lo + 4)
+                lut[:, 0, c] = np.clip((x - lo) / (hi - lo) * 255, 0, 255).astype(np.uint8)
+            self.lut = lut
+        return cv2.LUT(img, self.lut)
+
+    def on_mouse(self, ev, x, y, flags, param):
+        if ev != cv2.EVENT_LBUTTONDOWN:
+            return
+        sx = self._last_scale if hasattr(self, "_last_scale") else (1, 1)
+        x, y = x * sx[0], y * sx[1]
+        for (x0, y0, x1, y1, name) in self.buttons:
+            if x0 <= x < x1 and y0 <= y < y1:
+                self.act(name)
+
+    # drawing -------------------------------------------------------------
+    def draw_toolbar(self, img):
+        st = self.st
+        items = [("Stop [S]" if st.active else "Start [S]", "start"),
+                 ("Set last row [R]" if st.grid.ncols is not None else "Set row length [R]", "row"),
+                 ("Rows " + ("down" if st.grid.row_sign > 0 else "up") + " [F]", "flip"),
+                 ("Extra tile [Space]", "snap"), ("Exp- [", "exp-"), ("Exp+ ]", "exp+"),
+                 ("Gain- -", "gain-"), ("Gain+ =", "gain+"), ("AutoExp [A]", "ae"), ("WB [W]", "wb"),
+                 (f"Overlap {self.args.overlap:.2f} [,/.]", "ov+"),
+                 ("Contrast " + ("on" if self.stretch else "off") + " [C]", "stretch"), ("Quit [Q]", "quit")]
+        x = 6
+        self.buttons = []
+        for label, name in items:
+            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+            w = tw + 16
+            col = (70, 110, 70) if (name == "start" and not st.active) else (70, 70, 110) if name == "start" else (70, 70, 70)
+            cv2.rectangle(img, (x, 6), (x + w, self.TOOLBAR - 6), col, -1)
+            cv2.rectangle(img, (x, 6), (x + w, self.TOOLBAR - 6), (120, 120, 120), 1)
+            cv2.putText(img, label, (x + 8, self.TOOLBAR - 16), cv2.FONT_HERSHEY_SIMPLEX, 0.5, WHITE, 1, cv2.LINE_AA)
+            self.buttons.append((x, 6, x + w, self.TOOLBAR - 6, name))
+            x += w + 6
+
+    def state_color(self):
+        st = self.st
+        if not st.active:
+            return GREY
+        if st.tracker.state != Tracker.LOCKED:
+            return RED
+        if st.speed_pps > self.args.max_speed or self.too_fast():
+            return YELLOW
+        return GREEN
+
+    def too_fast(self):
+        """Per-update motion close to the search radius: the next jump could alias to a neighbouring row."""
+        tr = self.st.tracker
+        return tr.speed * tr.s > 0.6 * tr.radius
+
+    def draw_live(self, img, x0, y0, w, h):
+        f = self.frame
+        s = min(w / f.shape[1], h / f.shape[0])
+        dw, dh = int(f.shape[1] * s), int(f.shape[0] * s)
+        ox, oy = x0 + (w - dw) // 2, y0 + (h - dh) // 2
+        img[oy:oy + dh, ox:ox + dw] = self.boost(cv2.resize(f, (dw, dh), interpolation=cv2.INTER_AREA))
+        col = self.state_color()
+        cv2.rectangle(img, (ox, oy), (ox + dw - 1, oy + dh - 1), col, 3)
+        cx, cy = ox + dw // 2, oy + dh // 2
+        cv2.drawMarker(img, (cx, cy), col, cv2.MARKER_CROSS, 24, 1)
+        st = self.st
+        if st.active:
+            cell = st.grid.next_cell()
+            if cell is not None:
+                d = st.grid.target(*cell) - st.tracker.pos  # how far the view must move
+                dist = float(np.hypot(*d))
+                if dist > 1:
+                    L = min(dist * s, 0.45 * min(dw, dh))
+                    tip = (int(cx + d[0] / dist * L), int(cy + d[1] / dist * L))
+                    cv2.arrowedLine(img, (cx, cy), tip, YELLOW, 3, cv2.LINE_AA, tipLength=0.15)
+                cv2.putText(img, f"next r{cell[0]} c{cell[1]}: move {d[0]:+.0f}, {d[1]:+.0f} px",
+                            (ox + 10, oy + 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, YELLOW, 2, cv2.LINE_AA)
+            if st.tracker.state != Tracker.LOCKED:
+                cv2.putText(img, "LOST - move back to the red frame on the stitch", (ox + 10, oy + dh - 16),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, RED, 2, cv2.LINE_AA)
+            elif st.tracker.disagree_count >= 5:
+                cv2.putText(img, "POSSIBLE SLIP - coarse features disagree; check the stitch", (ox + 10, oy + dh - 16),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, YELLOW, 2, cv2.LINE_AA)
+            elif self.too_fast():
+                cv2.putText(img, "TOO FAST - tracking may slip a row", (ox + 10, oy + dh - 16),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, YELLOW, 2, cv2.LINE_AA)
+            elif st.speed_pps > self.args.max_speed:
+                cv2.putText(img, "slow down to capture", (ox + 10, oy + dh - 16),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, YELLOW, 2, cv2.LINE_AA)
+
+    def draw_mosaic(self, img, x0, y0, w, h):
+        st = self.st
+        cv2.rectangle(img, (x0, y0), (x0 + w - 1, y0 + h - 1), (60, 60, 60), 1)
+        if not st.active and st.disp.data is None:
+            cv2.putText(img, "Press Start [S] at the first (top-left) tile, then move right.",
+                        (x0 + 20, y0 + 40), cv2.FONT_HERSHEY_SIMPLEX, 0.7, WHITE, 1, cv2.LINE_AA)
+            return
+        g = st.grid
+        cells = g.order(extra_rows=1)
+        pts = [g.target(*c) for c in cells]
+        pos = st.tracker.pos
+        xs = [p[0] for p in pts] + [pos[0]]
+        ys = [p[1] for p in pts] + [pos[1]]
+        b = st.disp.bounds_full()
+        bx0, by0 = min(xs), min(ys)
+        bx1, by1 = max(xs) + st.fw, max(ys) + st.fh
+        if b:
+            bx0, by0, bx1, by1 = min(bx0, b[0]), min(by0, b[1]), max(bx1, b[2]), max(by1, b[3])
+        pad = 0.05 * max(bx1 - bx0, by1 - by0)
+        bx0, by0, bx1, by1 = bx0 - pad, by0 - pad, bx1 + pad, by1 + pad
+        s = min(w / (bx1 - bx0), h / (by1 - by0))  # display px per full px
+        vw, vh = int((bx1 - bx0) * s), int((by1 - by0) * s)
+        ox, oy = x0 + (w - vw) // 2, y0 + (h - vh) // 2
+        view, _ = st.disp.view(bx0, by0, bx1, by1)
+        view = cv2.resize(view, (vw, vh), interpolation=cv2.INTER_AREA)
+        # live frame ghosted onto the mosaic at the tracked position
+        fx, fy = int((pos[0] - bx0) * s), int((pos[1] - by0) * s)
+        fw, fh = int(st.fw * s), int(st.fh * s)
+        if fw > 2 and fh > 2:
+            live = cv2.resize(self.frame, (fw, fh), interpolation=cv2.INTER_AREA)
+            ax0, ay0, ax1, ay1 = max(0, fx), max(0, fy), min(vw, fx + fw), min(vh, fy + fh)
+            if ax1 > ax0 and ay1 > ay0:
+                roi = view[ay0:ay1, ax0:ax1]
+                lv = live[ay0 - fy:ay1 - fy, ax0 - fx:ax1 - fx]
+                view[ay0:ay1, ax0:ax1] = cv2.addWeighted(roi, 0.45, lv, 0.55, 0)
+        img[oy:oy + vh, ox:ox + vw] = self.boost(view)
+
+        def P(p):
+            return (int(ox + (p[0] + st.fw / 2 - bx0) * s), int(oy + (p[1] + st.fh / 2 - by0) * s))
+
+        nxt = g.next_cell()
+        poly = np.array([P(p) for p in pts], np.int32)
+        if len(poly) > 1:
+            cv2.polylines(img, [poly], False, GREY, 1, cv2.LINE_AA)
+        for c, p in zip(cells, pts):
+            q = P(p)
+            if c in g.captured:
+                rec = g.captured[c]
+                cv2.circle(img, P((rec["x"], rec["y"])), 4, GREEN, -1, cv2.LINE_AA)
+            elif c == nxt:
+                cv2.circle(img, q, 8, YELLOW, 2, cv2.LINE_AA)
+                tol = self.args.tol * min(g.sx, g.sy) * s
+                cv2.circle(img, q, max(3, int(tol)), YELLOW, 1, cv2.LINE_AA)
+            else:
+                cv2.circle(img, q, 4, GREY, 1, cv2.LINE_AA)
+        col = self.state_color()
+        cv2.rectangle(img, (ox + fx, oy + fy), (ox + fx + fw, oy + fy + fh), col, 2)
+        cv2.drawMarker(img, P(pos), col, cv2.MARKER_CROSS, 14, 2)
+
+    def draw_status(self, img, y0):
+        st, tr = self.st, self.st.tracker
+        w = st.writer
+        line1 = (f"{'ACTIVE' if st.active else 'idle'}  {tr.state if st.active else ''}  psr {tr.last_psr:4.1f} / mosaic {tr.last_abs_psr:4.1f}"
+                 f"  speed {st.speed_pps:5.0f} px/s  pos ({tr.pos[0]:.0f}, {tr.pos[1]:.0f})"
+                 f"  cam {getattr(self.src, 'fps', 0):.0f} fps  ui {self.ui_fps:.0f} fps  {self.src.info()}")
+        cv2.putText(img, line1, (8, y0 + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, WHITE, 1, cv2.LINE_AA)
+        if w is not None:
+            free = w.free_bytes()
+            gb = w.bytes / 1024 ** 3
+            line2 = (f"tiles {len(w.meta['tiles'])} (pending {w.pending})  saved {gb:.2f} GB"
+                     f"  free {free / 1024 ** 3 if free else 0:.0f} GB  grid {st.grid.ncols or '?'} x {st.grid.nrows or '?'}  -> {w.dir}")
+            col = RED if w.over_limit() else WHITE
+            cv2.putText(img, line2, (8, y0 + 40), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 1, cv2.LINE_AA)
+            if w.over_limit():
+                cv2.putText(img, f"WARNING: saves exceed {self.args.warn_gb:g} GB", (self.W - 380, y0 + 40),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, RED, 2, cv2.LINE_AA)
+            if w.errors:
+                cv2.putText(img, "SAVE ERROR: " + w.errors[-1], (8, y0 + 62), cv2.FONT_HERSHEY_SIMPLEX, 0.5, RED, 1)
+        msgs = [m for m in st.messages if time.time() - m[0] < 12][-1:]
+        for t, text, col in msgs:
+            cv2.putText(img, text, (8, y0 + 78), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 1, cv2.LINE_AA)
+
+    def render(self):
+        img = np.full((self.H, self.W, 3), 30, np.uint8)
+        self.draw_toolbar(img)
+        top, bot = self.TOOLBAR, self.H - self.STATUS
+        lw = int(self.W * 0.42)
+        self.draw_live(img, 4, top + 4, lw - 8, bot - top - 8)
+        self.draw_mosaic(img, lw, top + 4, self.W - lw - 4, bot - top - 8)
+        self.draw_status(img, bot)
+        return img
+
+    def run(self):
+        last_idx = -1
+        self.ui_fps = 0.0
+        t0, n = time.time(), 0
+        while not self.quit:
+            frame, idx = self.src.latest()
+            if idx != last_idx:
+                self.frame = frame
+                self.st.process(frame)
+                last_idx = idx
+            img = self.render()
+            cv2.imshow(self.win, img)
+            try:
+                _, _, ww, wh = cv2.getWindowImageRect(self.win)
+                if ww > 0 and wh > 0:
+                    self._last_scale = (self.W / ww, self.H / wh)
+            except cv2.error:
+                pass
+            k = cv2.waitKeyEx(1)
+            if k != -1:
+                if hasattr(self.src, "key") and self.src.key(k):
+                    pass
+                elif (k & 0xFF) in self.KEYS and k < 256:
+                    self.act(self.KEYS[k & 0xFF])
+            if cv2.getWindowProperty(self.win, cv2.WND_PROP_VISIBLE) < 1:
+                self.quit = True
+            n += 1
+            if time.time() - t0 > 1:
+                self.ui_fps = n / (time.time() - t0)
+                t0, n = time.time(), 0
+        self.st.stop()
+        cv2.destroyAllWindows()
+
+
+# ---------------------------------------------------------------------------
+# Headless autopilot (simulator only): drives the fake stage along the path and reports tracking error.
+# ---------------------------------------------------------------------------
+def run_autopilot(src, args):
+    frame, _ = src.latest()
+    st = Stitcher(frame.shape, args)
+    rng = np.random.default_rng(1)
+    # warm-up: wander around like a user getting into position (lets the flat-field be learned)
+    home = src.truth.copy()
+    for i in range(args.warmup):
+        src.vel = 400 * np.array([np.cos(i / 9), np.sin(i / 13)])
+        st.process(src.latest()[0])
+    src.vel[:] = 0
+    src.truth = home.copy()
+    frame, _ = src.latest()
+    st.start(frame, dict(source="sim-autopilot"))
+    truth0 = src.truth.copy()
+    errs, max_err = [], 0.0
+    lost_frames = 0
+    speed = args.sim_speed
+    for i in range(args.max_frames):
+        cell = st.grid.next_cell()
+        if cell is None:
+            break
+        if st.grid.ncols is None and sum(1 for (r, c) in st.grid.captured if r == 0) >= args.cols:
+            st.set_row_length()
+            continue
+        if st.grid.ncols is not None and st.grid.nrows is None and st.grid.current_row() >= args.rows - 1 \
+                and any(r == args.rows - 1 for (r, c) in st.grid.captured):
+            st.set_row_length()  # second press: fix last row
+        goal = truth0 + st.grid.target(*cell)
+        if st.tracker.state != Tracker.LOCKED:
+            goal = truth0 + st.tracker.pos  # like a user: go back to the last good position (red frame)
+            lost_frames += 1
+        d = goal - src.truth
+        dist = np.hypot(*d)
+        v = d / (dist + 1e-9) * min(speed, dist * 30 / 3)  # slow down near the dot
+        v += rng.normal(0, 0.1 * speed, 2)  # shaky hand
+        dv = v - src.vel
+        lim = args.sim_accel / 30.0  # hand can't change speed instantly
+        n_dv = np.hypot(*dv)
+        if n_dv > lim:
+            dv *= lim / n_dv
+        src.vel = src.vel + dv
+        frame, _ = src.latest()
+        st.process(frame)
+        err = st.tracker.pos - (src.truth - truth0)
+        e = float(np.hypot(*err))
+        errs.append(e)
+        max_err = max(max_err, e)
+    tiles = st.writer.meta["tiles"]
+    st.stop()
+    errs = np.array(errs)
+    print(f"frames {len(errs)}  lost {lost_frames}  tiles {len(tiles)}  pitch~{(st.tracker.pitch or 0) / st.tracker.s:.0f}px"
+          f"  radius {st.tracker.radius / st.tracker.s:.0f}px")
+    print(f"position error vs truth: median {np.median(errs):.1f}px  p95 {np.percentile(errs, 95):.1f}px  max {max_err:.1f}px")
+    return max_err
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(prog="tucsen-stitcher", description=__doc__,
+                                formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    p.add_argument("--source", choices=["camera", "sim"], default="camera")
+    p.add_argument("--sim-image", help="large image to pan over in --source sim")
+    p.add_argument("--sim-size", default="1536x1024", help="simulated frame size")
+    p.add_argument("--sim-speed", type=float, default=400, help="autopilot stage speed, px/s")
+    p.add_argument("--sim-accel", type=float, default=6000, help="autopilot max acceleration, px/s^2")
+    p.add_argument("--autopilot", action="store_true", help="sim only: drive the path automatically, headless")
+    p.add_argument("--cols", type=int, default=4, help="autopilot: tiles per row")
+    p.add_argument("--rows", type=int, default=3, help="autopilot: rows")
+    p.add_argument("--max-frames", type=int, default=4000)
+    p.add_argument("--warmup", type=int, default=80, help="autopilot: frames of wandering before Start")
+    p.add_argument("--out", default="scans", help="folder for saved sessions")
+    p.add_argument("--overlap", type=float, default=0.3, help="tile overlap fraction (grid density)")
+    p.add_argument("--rows-up", action="store_true", help="serpentine rows go up instead of down")
+    p.add_argument("--exposure", type=float, default=None,
+                   help="camera exposure, ms (default: auto-expose at launch, then lock; keep < ~30 for tracking)")
+    p.add_argument("--green", action="store_true", help="track on the green channel instead of the max-contrast colour mix")
+    p.add_argument("--no-flat", action="store_true", help="disable flat-field (dust/vignetting) learning")
+    p.add_argument("--no-stretch", action="store_true", help="start with display contrast boost off (toggle: C)")
+    p.add_argument("--gain", type=float, default=None, help="camera global gain")
+    p.add_argument("--keep-settings", action="store_true", help="don't touch camera exposure/gain")
+    p.add_argument("--bgr", action="store_true", help="camera already delivers BGR (swap colours if they look wrong)")
+    p.add_argument("--dll-dir", default=None, help="folder containing TUCam.dll")
+    p.add_argument("--track-width", type=int, default=640, help="frame width used for tracking")
+    p.add_argument("--radius", type=float, default=None, help="search radius in tracking px (default: 0.4 x pattern pitch)")
+    p.add_argument("--min-psr", type=float, default=7.0, help="min correlation peak-to-sidelobe ratio to trust a match")
+    p.add_argument("--tol", type=float, default=0.2, help="capture when within this fraction of a step from a dot")
+    p.add_argument("--max-speed", type=float, default=800, help="only capture below this speed, full px/s")
+    p.add_argument("--preview-scale", type=float, default=0.12, help="scale of the on-screen stitch")
+    p.add_argument("--warn-gb", type=float, default=4.0, help="warn when a session's saved tiles exceed this")
+    p.add_argument("--window", default="1600x900")
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.source == "sim":
+        from .sources import SimSource
+
+        if not args.sim_image:
+            sys.exit("--source sim needs --sim-image")
+        w, h = (int(v) for v in args.sim_size.lower().split("x"))
+        src = SimSource(args.sim_image, w, h)
+        if args.autopilot:
+            run_autopilot(src, args)
+            return
+    else:
+        from .sources import CameraSource
+
+        src = CameraSource(exposure_ms=args.exposure, gain=args.gain, rgb=not args.bgr, dll_dir=args.dll_dir,
+                           keep_settings=args.keep_settings)
+    try:
+        UI(src, args).run()
+    finally:
+        src.close()
+
+
+if __name__ == "__main__":
+    main()
