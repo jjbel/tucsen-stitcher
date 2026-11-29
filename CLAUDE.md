@@ -73,6 +73,9 @@ for whoever works on the code next. **Keep it up to date** (pitfalls, decisions,
   2x median 5 (removes dust) + Gaussian 2 at 768 px, saved as `<out>\flat_calibrated.npy`; wins
   over the learned flat, saved per session (meta `"flat": "calibrated"`), used by restitch
   (auto also picks up `../flat_calibrated.npy` for older sessions).
+  Result on the 9_01 scan (20261130-002256): colour drift and wedges gone; restitch's per-tile
+  gain correction dropped from 0.90-1.12 to 0.99-1.02, i.e. the flat explains almost all of it.
+  The calibrated flat itself is smooth (±4%), brightest top-centre.
 - Tile-median flat (restitch `--flat tiles`) works but leaks content that sits at the same height
   in every tile of a row (e.g. the die's top metal strip); it's blurred more for that reason.
 - restitch equalises per-tile gains from overlaps (log least squares) -> removes residual banding.
