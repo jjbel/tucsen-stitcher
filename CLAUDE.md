@@ -1,0 +1,99 @@
+# tucsen-stitcher — notes for Claude
+
+Live serpentine stitcher for a Tucsen-based USB camera on an Olympus microscope (sold with
+"Capture2.4", which is Tucsen Mosaic rebranded). User-facing docs are in README.md; this file is
+for whoever works on the code next. **Keep it up to date** (pitfalls, decisions, what was tried).
+
+## Workflow rules (from the user)
+
+- **Commit after every prompt** that changed files (stage specific paths; one concise commit).
+  Push to `origin` (github.com/jjbel/tucsen-stitcher, public) unless told otherwise.
+- Document pitfalls/failures here, concise user docs in README.md.
+- **Prefer real runs over simulator work.** The user does test runs on the chip and reports;
+  don't spend long fixing simulator-only artefacts (the user explicitly said so).
+- Don't open console windows for the user: the app runs via `pyw.exe` from the Start Menu /
+  Desktop shortcut (`python -m tucsen_stitcher.install`). Launch for tests with
+  `Start-Process` on the .lnk, not in the terminal panel.
+
+## Machine / environment
+
+- Windows 10 22H2. Python 3.12 user install: `%LOCALAPPDATA%\Programs\Python\Python312\python.exe`
+  (not on PATH in older shells). Git: `%LOCALAPPDATA%\Programs\Git\cmd\git.exe`.
+  gh: `C:\Program Files\GitHub CLI\gh.exe` (logged in as jjbel). Commits use the noreply address.
+- PowerShell script execution is **disabled** (`.ps1` won't run): use `.cmd` or Python.
+- Deps: numpy, opencv-python, pillow, pywin32 (install.py), gdstk (GDS work only).
+- Sessions/log go to `D:\Jai Bellare\tucsen-scans` (`tucsen-stitcher.log` there).
+- Mask project (GDS + IPKISS scripts): `C:\Users\jaibe\OneDrive\IIT\A semic\projects\s_o2p_v2`.
+  The chip under test was die `9_02` (9-die mask, TL corner (5.44, 10.66) mm). Visible layer looked
+  like W metal. Scale at the current objective is NOT the 0.95 µm/px from that repo's notes
+  (that was another objective); still to be calibrated against the GDS.
+
+## Camera (TUCam.dll via ctypes, tucam.py)
+
+- `TUCam.dll` lives in `C:\Program Files\Capture2.0`; Micro-Manager's adapter (MMTUCam.cpp, fetched
+  with a sparse git clone) confirmed the struct layouts. Official headers were not reachable.
+- Only one program can open the camera: **Capture2.4 must be closed**.
+- 3072x2048 RGB8. Frames arrive **RGB** (we flip to BGR) and **mirrored** by the optics (we flip
+  left-right; `--no-mirror` to disable).
+- Auto exposure on by default in the camera: with a dim lamp it climbs to ~200 ms -> 3 fps.
+  With fixed exposure <=20 ms the camera does ~39 fps at full res. We auto-expose once at launch
+  then lock (`TUIDC_ATEXPOSURE=0`).
+- **Auto white balance** (`TUIDC_ATWBALANCE`, value 2 = continuous) was on: it changed colour
+  tile-to-tile -> banding. We now lock it (0) at start; W does one-push then locks again.
+- Property IDs used: TUIDP_GLOBALGAIN=0, TUIDP_EXPOSURETM=1 (ms). Capa: RESOLUTION=0,
+  ATEXPOSURE=3, ATWBALANCE=6.
+
+## Tracking (tracker.py) — what matters and what failed
+
+- Periodic pads -> phase correlation has one peak per lattice translation. Global max picks the
+  neighbour row (Capture's failure). We search only within `0.4 x pitch` of the constant-velocity
+  prediction (pitch from autocorrelation at Start).
+- **Aperture problem** (first real scan slipped ~390 px over a big pad with only horizontal edges):
+  a ridge-shaped peak doesn't measure the along-ridge axis. Detect via peak curvature per axis and
+  keep the prediction on the weak axis.
+- **Stationary patterns** (sensor dust, fixed-pattern noise, vignetting) pull matches to zero shift
+  -> under-counting on sparse areas. Fine stage subtracts a running mean of the high-passed image
+  (learned only while moving). Flat-field division in the tracker is low-pass only.
+  Pitfall: learning a *sharp* flat from moving frames on a periodic chip learns the lattice itself
+  and biases to zero shift (caused row slips in sim) — keep the tracker's flat smoothed > pitch.
+- Coarse (pattern blurred away) estimate: **recovery only**. Letting it override a good fine match
+  caused slips (it locked onto static dust at zero shift). It also drives the "POSSIBLE SLIP" hint.
+- Mosaic re-registration threshold must be below the tile overlap: it was 0.35 with 0.3 overlap,
+  so it silently never ran at capture time. Now 0.15.
+- PSR does not detect aliasing (wrong-row matches score as high as right ones).
+
+## Image quality
+
+- Illumination has concentric rings / a teardrop with fairly sharp edges -> flat-field needs real
+  resolution: live FlatField is 384x256, blur 1.5 px, long memory (rate 0.005), saved per session
+  as flat.npy and as flat_latest.npy (warm start). Raw tiles are never modified.
+- Tile-median flat (restitch `--flat tiles`) works but leaks content that sits at the same height
+  in every tile of a row (e.g. the die's top metal strip); it's blurred more for that reason.
+- restitch equalises per-tile gains from overlaps (log least squares) -> removes residual banding.
+- Hold-still averaging: N frames (`--avg`, default 16) at each dot, saved as **16-bit PNG**;
+  restitch composes in 16-bit and `--stretch` maps to 8-bit afterwards.
+
+## Performance (measured, full-res 3072x2048, this PC)
+
+- Camera: ~39 fps at <=20 ms exposure. App loop was ~5 fps: tracking 85 ms + render 106 ms.
+- Fixes so far: cached text masks instead of a full-frame Pillow round trip (-50 ms), one shared
+  ~800 px downscale for display (-15 ms), flat smoothing refreshed every 25 updates. Now ~10 fps
+  (track 66 ms, render 36 ms). Big remaining costs: GaussianBlur (hp + coarse), full-res resize
+  to tracking size, two FFT correlations per frame.
+- Next steps if needed: run tracking on its own thread (OpenCV releases the GIL), ask the camera
+  for a binned stream for tracking and full-res only on capture, or a Rust/C++ core.
+
+## UI
+
+- OpenCV window; text via Pillow + bundled Fira Code (fonts/, OFL). Render at the real window size:
+  a fixed-size image stretched by OpenCV squashed the text.
+- Start Menu: the shortcut must have its own AppUserModelID (set via pywin32) and target `pyw.exe`
+  (not pythonw.exe, which IDLE's shortcut also targets). Even then Windows' Start Menu cache did not
+  show it during the session (StartMenuExperienceHost can't be restarted without admin); it should
+  appear after sign-in. Scripted "Pin to taskbar" is blocked on this Windows; the user pins it by
+  right-clicking the Desktop icon.
+
+## Simulator
+
+- `--source sim --sim-image <big png> --autopilot` drives a fake stage; reports error vs truth.
+  Useful for regressions, but its dust/vignette model differs from the real camera.

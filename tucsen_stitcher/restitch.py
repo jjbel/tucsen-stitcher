@@ -22,6 +22,18 @@ import numpy as np
 from .tracker import correlate, estimate_pitch, restricted_peak
 
 
+def read_tile(path):
+    """Tile as float32 on a 0..255 scale (8-bit tiles, or 16-bit averaged tiles with fractional values)."""
+    img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+    if img is None:
+        raise IOError(path)
+    sixteen = img.dtype == np.uint16
+    if img.ndim == 2:
+        img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    img = img[..., :3].astype(np.float32)
+    return img / 256.0 if sixteen else img
+
+
 def load(session):
     with open(os.path.join(session, "session.json")) as f:
         meta = json.load(f)
@@ -42,7 +54,7 @@ def register_pairs(session, tiles, fw, fh, reg_scale, radius_full, min_psr, log=
 
     def get(i):
         if i not in cache:
-            img = cv2.imread(os.path.join(session, tiles[i]["file"]), cv2.IMREAD_COLOR)
+            img = read_tile(os.path.join(session, tiles[i]["file"]))
             cache[i] = prep(img, reg_scale)
             if len(cache) > 12:
                 cache.pop(next(iter(cache)))
@@ -84,16 +96,20 @@ def solve(n, edges, init, iters=3, outlier_px=6.0, log=print):
     pos = init.copy()
     active = list(edges)
     for it in range(iters):
-        rows = len(active) + 1
+        # pairwise constraints + a weak prior pulling every tile to its tracked position: tiles with no
+        # registered overlap (faint/empty areas) keep the live position instead of collapsing to 0
+        m = len(active)
+        rows = m + n
         A = np.zeros((rows, n))
         bx, by, w = np.zeros(rows), np.zeros(rows), np.ones(rows)
         for k, (i, j, d, psr) in enumerate(active):
             A[k, j], A[k, i] = 1, -1
             bx[k], by[k] = d
             w[k] = min(psr, 40.0)
-        A[-1, 0] = 1  # anchor tile 0
-        bx[-1], by[-1] = init[0]
-        w[-1] = 1e3
+        for t in range(n):
+            A[m + t, t] = 1
+            bx[m + t], by[m + t] = init[t]
+            w[m + t] = 1e3 if t == 0 else 0.05
         sw = np.sqrt(w)[:, None]
         pos[:, 0] = np.linalg.lstsq(A * sw, bx * sw[:, 0], rcond=None)[0]
         pos[:, 1] = np.linalg.lstsq(A * sw, by * sw[:, 0], rcond=None)[0]
@@ -107,22 +123,89 @@ def solve(n, edges, init, iters=3, outlier_px=6.0, log=print):
     return pos
 
 
-def compose(session, tiles, pos, fw, fh, scale, out_path, log=print):
+def estimate_flat_from_tiles(session, tiles, log=print):
+    """Median of the (downsized) tiles, heavily smoothed: works when tiles cover varied content."""
+    from .flatfield import SIZE
+
+    stack = []
+    for t in tiles:
+        img = read_tile(os.path.join(session, t["file"]))
+        s = cv2.resize(img, SIZE, interpolation=cv2.INTER_AREA)
+        stack.append(s / (s.reshape(-1, 3).mean(0) + 1e-3))
+    f = np.median(np.stack(stack), axis=0)
+    # stronger blur than live: tiles in one row share content at the same height (it leaks into the median)
+    f = cv2.GaussianBlur(f, (0, 0), 0.03 * SIZE[0])
+    f /= f.reshape(-1, 3).mean(0)
+    log(f"flat-field estimated from {len(tiles)} tiles (better: one learned live, saved as flat.npy)")
+    return np.clip(f, 0.2, 5.0).astype(np.float32)
+
+
+def tile_gains(session, tiles, pos, fw, fh, flat=None, s=0.1, log=print):
+    """Per-tile, per-channel gains that make overlapping tiles agree (removes banding from
+    exposure / white-balance drift). Least squares in log space, mean gain 1."""
+    from .flatfield import apply
+
+    small = []
+    for t in tiles:
+        img = read_tile(os.path.join(session, t["file"]))
+        img = cv2.resize(img, (int(fw * s), int(fh * s)), interpolation=cv2.INTER_AREA)
+        small.append(apply(img, flat) + 1.0)
+    n = len(tiles)
+    rows, rhs = [], []
+    for i in range(n):
+        for j in range(i + 1, n):
+            d = pos[j] - pos[i]
+            ox, oy = fw - abs(d[0]), fh - abs(d[1])
+            if ox < 0.08 * fw or oy < 0.08 * fh:
+                continue
+            x0i, y0i, x0j, y0j = max(0, d[0]), max(0, d[1]), max(0, -d[0]), max(0, -d[1])
+            w, h = int(ox * s), int(oy * s)
+            a = small[i][int(y0i * s):int(y0i * s) + h, int(x0i * s):int(x0i * s) + w]
+            b = small[j][int(y0j * s):int(y0j * s) + h, int(x0j * s):int(x0j * s) + w]
+            hh, ww = min(a.shape[0], b.shape[0]), min(a.shape[1], b.shape[1])
+            if hh < 4 or ww < 4:
+                continue
+            ma, mb = a[:hh, :ww].reshape(-1, 3).mean(0), b[:hh, :ww].reshape(-1, 3).mean(0)
+            r = np.zeros(n)
+            r[i], r[j] = 1, -1  # log g_i + log a = log g_j + log b
+            rows.append(r)
+            rhs.append(np.log(mb) - np.log(ma))
+    if not rows:
+        return np.ones((n, 3), np.float32)
+    A = np.vstack(rows + [np.ones(n) * 10])
+    B = np.vstack(rhs + [np.zeros(3)])
+    lg = np.linalg.lstsq(A, B, rcond=None)[0]
+    g = np.exp(lg)
+    log(f"tile gain correction: {g.min():.2f} .. {g.max():.2f} from {len(rows)} overlaps")
+    return g.astype(np.float32)
+
+
+def compose(session, tiles, pos, fw, fh, scale, out_path, log=print, flat=None, gains=None, stretch=False):
     pos = pos - pos.min(0)
     W = int(np.ceil((pos[:, 0].max() + fw) * scale))
     H = int(np.ceil((pos[:, 1].max() + fh) * scale))
     log(f"composing {W} x {H} px ({W * H * 3 / 1e9:.2f} GB in memory)")
-    canvas = np.zeros((H, W, 3), np.uint8)
+    # 16-bit canvas: averaged tiles carry sub-8-bit precision (needed when stretching faint contrast)
+    canvas = np.zeros((H, W, 3), np.uint16)
     best = np.full((H, W), 65535, np.uint16)
+    any16 = False
     tw, th = int(round(fw * scale)), int(round(fh * scale))
     yy, xx = np.mgrid[0:th, 0:tw]
     # normalised Chebyshev distance from the tile centre: nearest-centre wins (no ghosting)
     dist = np.maximum(np.abs(xx - tw / 2) / (tw / 2), np.abs(yy - th / 2) / (th / 2))
     dist = (dist * 60000).astype(np.uint16)
     for k, t in enumerate(tiles):
-        img = cv2.imread(os.path.join(session, t["file"]), cv2.IMREAD_COLOR)
+        any16 = any16 or t.get("bits") == 16
+        img = read_tile(os.path.join(session, t["file"]))
         if scale != 1:
             img = cv2.resize(img, (tw, th), interpolation=cv2.INTER_AREA)
+        if flat is not None:
+            from .flatfield import apply
+
+            img = apply(img, flat)
+        if gains is not None:
+            img = img * gains[k]
+        img = np.clip(img * 256.0, 0, 65535).astype(np.uint16)
         # sub-pixel placement via warpAffine
         x, y = pos[k] * scale
         ix, iy = int(np.floor(x)), int(np.floor(y))
@@ -134,6 +217,18 @@ def compose(session, tiles, pos, fw, fh, scale, out_path, log=print):
         m = d < sub_b
         canvas[iy:y1, ix:x1][m] = img[:y1 - iy, :x1 - ix][m]
         sub_b[m] = d[m]
+    if stretch:  # 8-bit, contrast-stretched from the 16-bit data
+        valid = best < 65535
+        out = np.zeros((H, W, 3), np.uint8)
+        x = np.arange(65536, dtype=np.float32)
+        for c in range(3):
+            ch = canvas[..., c]
+            lo, hi = np.percentile(ch[valid][::97], [0.5, 99.5])
+            lut = np.clip((x - lo) / max(hi - lo, 1024) * 255, 0, 255).astype(np.uint8)
+            out[..., c] = lut[ch]
+        canvas = out
+    elif not any16:
+        canvas = (canvas >> 8).astype(np.uint8)
     ok = cv2.imwrite(out_path, canvas)
     log(f"wrote {out_path}" if ok else f"FAILED to write {out_path}")
     return pos
@@ -148,6 +243,11 @@ def main(argv=None):
                    help="max correction vs tracked offset, full px (default 0.4 x pattern pitch)")
     p.add_argument("--min-psr", type=float, default=8.0)
     p.add_argument("--no-refine", action="store_true", help="use tracked positions as-is")
+    p.add_argument("--no-flat", action="store_true", help="don't flat-field correct the tiles")
+    p.add_argument("--flat", choices=["auto", "tiles"], default="auto",
+                   help="auto: session flat.npy if present, else estimate from tiles; tiles: always estimate")
+    p.add_argument("--no-gain", action="store_true", help="don't equalise brightness/colour between tiles")
+    p.add_argument("--stretch", action="store_true", help="contrast-stretch the output (faint samples)")
     p.add_argument("--out", default=None, help="output file (default <session>/stitched.png)")
     a = p.parse_args(argv)
     meta, tiles = load(a.session)
@@ -163,7 +263,7 @@ def main(argv=None):
             if pt and ts:
                 radius = 0.4 * pt / ts
             else:
-                img = cv2.imread(os.path.join(a.session, tiles[0]["file"]), cv2.IMREAD_COLOR)
+                img = read_tile(os.path.join(a.session, tiles[0]["file"]))
                 small = prep(img, 0.25)
                 pitch = estimate_pitch(small, cv2.createHanningWindow(small.shape[::-1], cv2.CV_32F))
                 radius = 0.4 * pitch / 0.25 if pitch else 0.05 * fw
@@ -174,7 +274,21 @@ def main(argv=None):
             moved = np.hypot(*(pos - init - (pos[0] - init[0])).T)
             print(f"correction vs live tracking: median {np.median(moved):.1f}px, max {moved.max():.1f}px")
     out = a.out or os.path.join(a.session, "stitched.png")
-    final = compose(a.session, tiles, pos, fw, fh, a.scale, out)
+    flat = None
+    if not a.no_flat:
+        fp = os.path.join(a.session, "flat.npy")
+        from .flatfield import SIZE
+
+        old = os.path.exists(fp) and np.load(fp).shape[:2] != (SIZE[1], SIZE[0])  # pre-v0.2 low-res flat
+        if (a.flat == "tiles" or old) and len(tiles) >= 4:
+            flat = estimate_flat_from_tiles(a.session, tiles)
+        elif os.path.exists(fp):
+            flat = np.load(fp)
+            print("flat-field: using flat.npy from the live session")
+        elif len(tiles) >= 4:
+            flat = estimate_flat_from_tiles(a.session, tiles)
+    gains = None if a.no_gain else tile_gains(a.session, tiles, pos, fw, fh, flat)
+    final = compose(a.session, tiles, pos, fw, fh, a.scale, out, flat=flat, gains=gains, stretch=a.stretch)
     meta["restitched_positions"] = [[float(x), float(y)] for x, y in final]
     with open(os.path.join(a.session, "restitch.json"), "w") as f:
         json.dump({"positions": meta["restitched_positions"], "files": [t["file"] for t in tiles]}, f, indent=1)

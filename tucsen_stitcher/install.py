@@ -58,19 +58,53 @@ def make_icon(path=ICON):
 
 
 def pythonw():
+    """(target, extra args). Prefer the py launcher's pyw.exe: the Start Menu hides shortcuts whose
+    target is the same pythonw.exe that IDLE's shortcut uses (seen on Windows 10 22H2)."""
     exe = sys.executable
+    pyw = os.path.join(os.environ.get("LOCALAPPDATA", ""), r"Programs\Python\Launcher\pyw.exe")
+    if not os.path.exists(pyw):
+        pyw = r"C:\Windows\pyw.exe"
+    if os.path.exists(pyw):
+        return pyw, f"-{sys.version_info[0]}.{sys.version_info[1]} "
     cand = os.path.join(os.path.dirname(exe), "pythonw.exe")
-    return cand if os.path.exists(cand) else exe
+    return (cand if os.path.exists(cand) else exe), ""
+
+
+AUMID = "jjbel.tucsen-stitcher"  # also set by the app at startup, so its window groups with the pin
 
 
 def shortcut(lnk, target, args, workdir, icon, desc):
+    """Shortcut with an explicit AppUserModelID. Without one, Windows de-duplicates it against other
+    shortcuts to pythonw.exe (e.g. IDLE) and it never shows in the Start Menu."""
+    import pythoncom
+    from win32com.propsys import propsys, pscon
+    from win32com.shell import shell
+
+    link = pythoncom.CoCreateInstance(shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink)
+    link.SetPath(target)
+    link.SetArguments(args)
+    link.SetWorkingDirectory(workdir)
+    link.SetIconLocation(icon, 0)
+    link.SetDescription(desc)
+    store = link.QueryInterface(propsys.IID_IPropertyStore)
+    store.SetValue(pscon.PKEY_AppUserModel_ID, propsys.PROPVARIANTType(AUMID))
+    store.Commit()
+    link.QueryInterface(pythoncom.IID_IPersistFile).Save(lnk, 0)
+
+
+def pin_to_taskbar(lnk):
+    """Windows 10 hides the 'Pin to taskbar' verb from scripts; registering the taskband pin handler
+    as a temporary HKCU verb exposes it. The key is removed again afterwards."""
     ps = (
-        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:LNK);"
-        "$s.TargetPath=$env:TGT;$s.Arguments=$env:ARGS;$s.WorkingDirectory=$env:WD;"
-        "$s.IconLocation=$env:ICO;$s.Description=$env:DESC;$s.Save()"
+        "$k='HKCU:\\Software\\Classes\\*\\shell\\tucsenpin';"
+        "New-Item $k -Force | Out-Null;"
+        "Set-ItemProperty $k -Name ExplorerCommandHandler -Value '{90AA3A4E-1CBA-4233-B8BB-535773D48449}';"
+        "try { $f=(New-Object -ComObject Shell.Application).Namespace((Split-Path $env:LNK)).ParseName((Split-Path $env:LNK -Leaf));"
+        " $f.InvokeVerb('tucsenpin') } finally { Remove-Item $k -Recurse -Force }"
     )
-    env = dict(os.environ, LNK=lnk, TGT=target, ARGS=args, WD=workdir, ICO=icon + ",0", DESC=desc)
-    subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], check=True, env=env)
+    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                       env=dict(os.environ, LNK=lnk), capture_output=True, text=True)
+    return r.returncode == 0
 
 
 def main(argv=None):
@@ -78,6 +112,7 @@ def main(argv=None):
     p.add_argument("--desktop", action="store_true", help="also put a shortcut on the Desktop")
     p.add_argument("--out", default=None, help="sessions folder to pass to the app (--out)")
     p.add_argument("--remove", action="store_true", help="remove the shortcuts")
+    p.add_argument("--no-pin", action="store_true", help="don't pin to the taskbar")
     a = p.parse_args(argv)
     start_menu = os.path.join(os.environ["APPDATA"], r"Microsoft\Windows\Start Menu\Programs", NAME + ".lnk")
     desktop = os.path.join(os.path.expanduser("~"), "Desktop", NAME + ".lnk")
@@ -89,11 +124,16 @@ def main(argv=None):
                 print("removed", t)
         return
     make_icon()
-    args = "-m tucsen_stitcher" + (f' --out "{a.out}"' if a.out else "")
+    target, pre = pythonw()
+    args = pre + "-m tucsen_stitcher" + (f' --out "{a.out}"' if a.out else "")
     for lnk in targets:
-        shortcut(lnk, pythonw(), args, os.path.dirname(HERE), ICON, "Live serpentine stitching for Tucsen cameras")
+        shortcut(lnk, target, args, os.path.dirname(HERE), ICON, "Live serpentine stitching for Tucsen cameras")
         print("created", lnk)
-    print('Open the Start Menu, find "tucsen-stitcher", right-click -> Pin to taskbar.')
+    if not a.no_pin:
+        if pin_to_taskbar(start_menu):
+            print("pinned to the taskbar")
+        else:
+            print('could not pin automatically: Start Menu -> "tucsen-stitcher" -> right-click -> Pin to taskbar')
 
 
 if __name__ == "__main__":

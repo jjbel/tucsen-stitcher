@@ -11,7 +11,8 @@ import numpy as np
 class CameraSource:
     """Grabs frames from TUCam on a thread; `latest()` returns the newest (frame, index)."""
 
-    def __init__(self, exposure_ms=20.0, gain=None, rgb=True, dll_dir=None, keep_settings=False):
+    def __init__(self, exposure_ms=20.0, gain=None, rgb=True, dll_dir=None, keep_settings=False, mirror=True):
+        self.mirror = mirror  # the microscope optics mirror the image; flip so text reads correctly
         from .tucam import TUCam, TUIDP_GLOBALGAIN
 
         self._gain_id = TUIDP_GLOBALGAIN
@@ -32,6 +33,16 @@ class CameraSource:
                 first = img
         if first is None:
             raise RuntimeError("camera produced no frames")
+        if not keep_settings:
+            # Continuous auto white balance (capability value 2) shifts the colour from tile to tile,
+            # which shows up as banding in the stitch. Lock it after start-up.
+            from .tucam import TUIDC_ATWBALANCE
+
+            wb = self.cam.get_capa(TUIDC_ATWBALANCE)
+            self.cam.set_capa(TUIDC_ATWBALANCE, 0)
+            from .log import log as _log
+
+            _log.info(f"auto white balance was {wb} -> locked (0)")
         if not keep_settings and not exposure_ms:
             e = self.cam.exposure_ms
             self.cam.exposure_ms = min(e, 30.0) if e else 20.0
@@ -52,7 +63,11 @@ class CameraSource:
             img = (img >> 8).astype(np.uint8)
         if img.ndim == 3 and self.rgb:
             img = img[..., ::-1]
-        return np.ascontiguousarray(img if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR))
+        if img.ndim == 2:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        if self.mirror:
+            img = cv2.flip(img, 1)
+        return np.ascontiguousarray(img)
 
     def _run(self):
         t0, n = time.time(), 0
@@ -90,7 +105,11 @@ class CameraSource:
         self.cam.auto_exposure(on)
 
     def white_balance(self):
-        self.cam.one_push_white_balance()
+        from .tucam import TUIDC_ATWBALANCE
+
+        self.cam.one_push_white_balance()  # one push, then it stays fixed
+        time.sleep(0.5)
+        self.cam.set_capa(TUIDC_ATWBALANCE, 0)
 
     def close(self):
         self._stop = True

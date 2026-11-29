@@ -21,6 +21,8 @@ class Match:
     dy: float
     psr: float  # peak-to-sidelobe ratio (confidence)
     at_edge: bool  # peak lies on the rim of the search window -> real motion may be larger
+    weak_x: bool = False  # peak is a ridge along x (only horizontal edges in view): x is not measured
+    weak_y: bool = False
 
 
 class Preproc:
@@ -36,6 +38,8 @@ class Preproc:
         # moving content averages out, the stationary multiplicative pattern remains.
         self.flat = None
         self.flat_n = 0
+        self.bg = None  # stationary high-pass pattern
+        self.bg_rate = 0.02
         self.flat_rate = flat_rate
         self.motion_thresh = motion_thresh
         self._last = None
@@ -45,6 +49,7 @@ class Preproc:
         if moving is None:
             moving = self._last is not None and float(cv2.absdiff(small, self._last).mean()) > self.motion_thresh
         self._last = small
+        self.moving = moving
         if not moving:
             return
         ratio = small / (cv2.GaussianBlur(small, (0, 0), 0.03 * self.size[0]) + 1.0)
@@ -57,7 +62,7 @@ class Preproc:
     def correct(self, small):
         if self.flat is None or self.flat_n < 15:
             return small
-        if self._flat_n_used != self.flat_n:
+        if self._flat_s is None or self.flat_n - self._flat_n_used >= 25:  # big blur: refresh occasionally
             # Keep only the large-scale part (vignetting / illumination). On periodic samples the
             # running average never fully cancels the pattern itself, and dividing a residual
             # lattice out would bias every match towards zero shift.
@@ -112,6 +117,14 @@ class Preproc:
         self.observe(small, moving)
         small = self.correct(small)
         out = self.highpass(small)
+        # Subtract the stationary fine pattern (sensor dust, fixed-pattern noise). It doesn't move with
+        # the sample, so it pulls matches towards zero shift: on sparse areas the tracker then
+        # under-counts motion (the slip seen in the first real scan).
+        if self.bg is None:
+            self.bg = np.zeros_like(out)
+        if getattr(self, "moving", False):
+            cv2.accumulateWeighted(out, self.bg, self.bg_rate)
+        out = out - self.bg
         s = out.std()
         if s > 1e-6:
             out /= s
@@ -173,7 +186,14 @@ def restricted_peak(r, pred, radius) -> Match:
     mu, sd = cv2.meanStdDev(r)  # whole surface; the peak's own area is negligible
     psr = float((peak - mu[0, 0]) / (sd[0, 0] + 1e-9))
     dist = np.hypot(dx - px, dy - py)
-    return Match(dx, dy, psr, dist > 0.8 * radius)
+    # aperture problem: curvature of the peak along each axis. A ridge (e.g. only long horizontal
+    # edges in view) is sharp across it and flat along it, so that axis is unmeasured.
+    k = 3
+    cx = 2 * peak - r[y, (x - k) % w] - r[y, (x + k) % w]
+    cy = 2 * peak - r[(y - k) % h, x] - r[(y + k) % h, x]
+    weak_x = cx < 0.3 * cy
+    weak_y = cy < 0.3 * cx
+    return Match(dx, dy, psr, dist > 0.8 * radius, bool(weak_x), bool(weak_y))
 
 
 def estimate_pitch(img, window, min_lag=4):
@@ -211,14 +231,21 @@ class Coarse:
         self.lp = 0.5 * pitch
         self.hp = 3.0 * pitch
         self.window = cv2.createHanningWindow(self.size, cv2.CV_32F)
+        self.bg = None
 
-    def __call__(self, small):
+    def __call__(self, small, moving=False):
         """`small` should already be flat-field corrected (Preproc.correct)."""
         c = cv2.resize(small, self.size, interpolation=cv2.INTER_AREA)  # area-average first (cheap blur)
         # divide out any residual illumination gradient
         c = c / (cv2.GaussianBlur(c, (0, 0), 0.25 * min(self.size)) + 1.0)
         lp = cv2.GaussianBlur(c, (0, 0), max(0.5, self.lp / self.down))
         c = lp - cv2.GaussianBlur(lp, (0, 0), self.hp / self.down)
+        # stationary pattern (blurred dust etc.) would make the coarse match read "no motion"
+        if self.bg is None:
+            self.bg = np.zeros_like(c)
+        if moving:
+            cv2.accumulateWeighted(c, self.bg, 0.03)
+        c = c - self.bg
         s = c.std()
         return c / s if s > 1e-6 else c, s
 
@@ -242,6 +269,10 @@ class Tracker:
                  min_psr=7.0, keyframe_frac=0.18, radius_pitch_frac=0.4, coarse_psr=12.0):
         self.coarse = None
         self.coarse_psr = coarse_psr
+        # Tiles are captured at (1 - overlap) steps, so at capture time the overlap with the previous
+        # tile is ~0.3. A threshold above that (it was 0.35) silently disabled mosaic correction.
+        self.min_ref_overlap = 0.15
+        self.weak = (False, False)
         self.coarse_used = False
         self.last_coarse_psr = 0.0
         self.pre = Preproc(frame_shape, track_width)
@@ -285,7 +316,7 @@ class Tracker:
     def _coarse_of(self, small):
         if self.coarse is None:
             return None
-        return self.coarse(small)[0]
+        return self.coarse(small, getattr(self.pre, "moving", False))[0]
 
     def observe(self, frame):
         """Call on frames while not tracking, so the flat-field is learned before Start."""
@@ -333,8 +364,10 @@ class Tracker:
             self.disagree_count = self.disagree_count + 1 if disagree and not self.coarse_used else 0
         self.last_psr = m.psr
         ok = m.psr >= self.min_psr and not m.at_edge
+        self.weak = (m.weak_x, m.weak_y)
         if ok:
-            new_off = np.array([m.dx, m.dy])
+            # unmeasured axis (aperture problem): keep the constant-velocity prediction
+            new_off = np.array([pred[0] if m.weak_x else m.dx, pred[1] if m.weak_y else m.dy])
             step = new_off - self.off
             self.vel = 0.5 * self.vel + 0.5 * step
             self.off = new_off
@@ -351,14 +384,14 @@ class Tracker:
             ref = mosaic_ref(self.pos, (self.tw, self.th))
             if ref is not None:
                 rimg, rmask = ref
-                if rmask.mean() > 0.35:
+                if rmask.mean() > self.min_ref_overlap:
                     rr = correlate(img, rimg, self.window, ref_mask=rmask)
                     rad = self.radius if not ok else max(3.0, 0.5 * self.radius)
                     am = restricted_peak(rr, (0.0, 0.0), rad)
                     self.last_abs_psr = am.psr
                     if am.psr >= self.min_psr and not am.at_edge:
                         # content of cur is shifted by +d vs mosaic at pos -> camera is at pos - d/s
-                        corr = -np.array([am.dx, am.dy]) / self.s
+                        corr = -np.array([0.0 if am.weak_x else am.dx, 0.0 if am.weak_y else am.dy]) / self.s
                         self.pos = self.pos + corr
                         abs_ok = True
                         if not ok:

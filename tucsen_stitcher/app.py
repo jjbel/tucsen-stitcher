@@ -15,10 +15,13 @@ import cv2
 import numpy as np
 
 from . import log as logmod
+from .flatfield import FlatField
+from .flatfield import apply as apply_flat
 from .grid import SerpentineGrid
 from .log import log
 from .mosaic import GrowCanvas
 from .storage import SessionWriter
+from .textdraw import TextLayer, text_width
 from .tracker import Tracker
 
 GREEN, YELLOW, RED, GREY, WHITE, CYAN = (80, 220, 80), (0, 220, 255), (60, 60, 255), (150, 150, 150), (255, 255, 255), (255, 220, 0)
@@ -38,7 +41,12 @@ class Stitcher:
         self.preview_scale = args.preview_scale
         self.active = False
         self.writer = None
-        self.messages = []  # (time, text, color)
+        self.cflat = FlatField()
+        self._flat_latest = os.path.join(args.out, "flat_latest.npy")
+        if self.cflat.load(self._flat_latest):
+            log.info("flat-field: warm start from flat_latest.npy (keeps learning while the stage moves)")
+        self._fn = 0
+        self.hold = None  # hold-still averaging state at a dot
         self.last_t = time.time()
         self.speed_pps = 0.0
         self.new_session()
@@ -71,7 +79,10 @@ class Stitcher:
             self.say(f"tracking channel = {w[0]:+.2f} B {w[1]:+.2f} G {w[2]:+.2f} R")
         self.say(f"pattern pitch ~{p / self.tracker.s:.0f} px, search radius {self.tracker.radius / self.tracker.s:.0f} px"
                  if p else f"no periodic pattern found, search radius {self.tracker.radius / self.tracker.s:.0f} px")
-        self.capture(frame, (0, 0))
+        if self.args.avg <= 1:
+            self.capture(frame, (0, 0))
+        else:
+            self.say(f"Hold still on each dot until the bar fills ({self.args.avg} frames averaged)")
 
     def stop(self):
         if not self.active:
@@ -84,6 +95,9 @@ class Stitcher:
             if b:
                 img, _ = self.disp.view(*b)
                 cv2.imwrite(os.path.join(w.dir, "preview.png"), img)
+        if self.cflat.ready():
+            self.cflat.save(os.path.join(w.dir, "flat.npy"))
+            self.cflat.save(self._flat_latest)
         self.say(f"Stopping: writing {w.pending} pending tiles...")
         w.close()
         self.say(f"Saved {len(w.meta['tiles'])} tiles ({w.bytes / 1024 ** 3:.2f} GB) in {w.dir}", GREEN)
@@ -117,31 +131,68 @@ class Stitcher:
         now = time.time()
         dt = max(1e-3, now - self.last_t)
         self.last_t = now
+        self._fn += 1
         if not self.active:
             self.tracker.observe(frame)  # learn flat-field (dust/vignetting) while positioning
+            self._learn_flat(frame)
             return
         self.tracker.update(frame, mosaic_ref=self.ref_crop if self.ref.data is not None else None)
+        self._learn_flat(frame)
         self.speed_pps = 0.7 * self.speed_pps + 0.3 * (self.tracker.speed / dt)
         if self.tracker.state != Tracker.LOCKED or self.tracker.good_count < 2:
             return
         tol = self.args.tol * min(self.grid.sx, self.grid.sy)
         cell = self.grid.nearest_uncaptured(self.tracker.pos, tol)
-        if cell is not None and self.speed_pps <= self.args.max_speed:
-            self.capture(frame, cell)
+        if self.args.avg <= 1:
+            if cell is not None and self.speed_pps <= self.args.max_speed:
+                self.capture(frame, cell)
+            return
+        # Hold-still averaging: while the user stays on a dot, accumulate frames; the averaged tile
+        # has ~sqrt(N) less white noise (matters once a faint pattern is contrast-boosted).
+        h = self.hold
+        if cell is None:
+            self.hold = None
+            return
+        if self.speed_pps > self.args.hold_speed:
+            if h is not None and h["n"] > 0:
+                self.hold = None  # moved: start again
+            return
+        if h is None or h["cell"] != cell or np.hypot(*(self.tracker.pos - h["pos0"])) > self.args.hold_px:
+            h = self.hold = dict(cell=cell, acc=np.zeros(frame.shape, np.float32), n=0, pos0=self.tracker.pos.copy())
+        cv2.accumulate(frame, h["acc"])
+        h["n"] += 1
+        if h["n"] >= self.args.avg:
+            avg = h["acc"] / h["n"]
+            self.hold = None
+            self.capture(avg, cell, n_avg=h["n"])
 
-    def capture(self, frame, cell=None):
+    def _learn_flat(self, frame):
+        if getattr(self.tracker.pre, "moving", False) and self._fn % 2 == 0:
+            was = self.cflat.ready()
+            self.cflat.update(frame)
+            if self.cflat.ready() and not was:
+                log.info("flat-field ready (applied to the preview and by restitch; raw tiles untouched)")
+
+    def capture(self, frame, cell=None, n_avg=1):
+        """frame: uint8 BGR, or a float32 average (saved as 16-bit PNG to keep the extra precision)."""
         pos = self.tracker.pos.copy()
         rec = dict(row=cell[0] if cell else None, col=cell[1] if cell else None,
                    x=float(pos[0]), y=float(pos[1]), psr=float(self.tracker.last_psr),
-                   abs_psr=float(self.tracker.last_abs_psr))
+                   abs_psr=float(self.tracker.last_abs_psr), n_avg=int(n_avg))
         if cell is None:
             self.extra += 1
-        rec = self.writer.add_tile(frame, rec)
+        if frame.dtype != np.uint8:
+            rec["bits"] = 16
+            self.writer.add_tile(np.clip(frame * 256.0 + 0.5, 0, 65535).astype(np.uint16), rec)
+            frame = np.clip(frame + 0.5, 0, 255).astype(np.uint8)
+            rec = self.writer.meta["tiles"][-1]
+        else:
+            rec = self.writer.add_tile(frame, rec)
         if cell is not None:
             self.grid.captured[cell] = rec
         ps = self.preview_scale
         small = cv2.resize(frame, (max(1, int(self.fw * ps)), max(1, int(self.fh * ps))), interpolation=cv2.INTER_AREA)
-        self.disp.paste(small, pos[0], pos[1])
+        self.disp.paste(apply_flat(small, self.cflat.flat()), pos[0], pos[1])
         pre = self.tracker.pre
         hp = pre.highpass(pre.corrected(frame))
         hp /= hp.std() + 1e-6
@@ -167,6 +218,7 @@ class UI:
         self.frame = frame
         self.quit = False
         self.auto_exp = False
+        self.tx = TextLayer()
         self.stretch = not args.no_stretch
         self.lut = None
         self._lut_n = 0
@@ -230,7 +282,7 @@ class UI:
             return img
         self._lut_n += 1
         if self.lut is None or self._lut_n % 15 == 0:
-            s = cv2.resize(self.frame, (256, 171), interpolation=cv2.INTER_AREA).reshape(-1, 3)
+            s = cv2.resize(self.small_frame(), (256, 171), interpolation=cv2.INTER_AREA).reshape(-1, 3)
             lut = np.zeros((256, 1, 3), np.uint8)
             x = np.arange(256, dtype=np.float32)
             for c in range(3):
@@ -239,6 +291,16 @@ class UI:
                 lut[:, 0, c] = np.clip((x - lo) / (hi - lo) * 255, 0, 255).astype(np.uint8)
             self.lut = lut
         return cv2.LUT(img, self.lut)
+
+    def small_frame(self):
+        """One shared ~1/4-size copy of the current frame for all display paths (full-frame resizes
+        were a large part of the render time)."""
+        if getattr(self, "_sf_id", None) != id(self.frame):
+            f = self.frame
+            w = min(f.shape[1], 800)
+            self._sf = cv2.resize(f, (w, int(round(f.shape[0] * w / f.shape[1]))), interpolation=cv2.INTER_AREA)
+            self._sf_id = id(self.frame)
+        return self._sf
 
     def on_mouse(self, ev, x, y, flags, param):
         if ev != cv2.EVENT_LBUTTONDOWN:
@@ -262,12 +324,11 @@ class UI:
         x = 6
         self.buttons = []
         for label, name in items:
-            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
-            w = tw + 16
+            w = text_width(label, 15) + 18
             col = (70, 110, 70) if (name == "start" and not st.active) else (70, 70, 110) if name == "start" else (70, 70, 70)
             cv2.rectangle(img, (x, 6), (x + w, self.TOOLBAR - 6), col, -1)
             cv2.rectangle(img, (x, 6), (x + w, self.TOOLBAR - 6), (120, 120, 120), 1)
-            cv2.putText(img, label, (x + 8, self.TOOLBAR - 16), cv2.FONT_HERSHEY_SIMPLEX, 0.5, WHITE, 1, cv2.LINE_AA)
+            self.tx.put(label, (x + w // 2, self.TOOLBAR // 2), 15, WHITE, anchor="mm")
             self.buttons.append((x, 6, x + w, self.TOOLBAR - 6, name))
             x += w + 6
 
@@ -291,7 +352,8 @@ class UI:
         s = min(w / f.shape[1], h / f.shape[0])
         dw, dh = int(f.shape[1] * s), int(f.shape[0] * s)
         ox, oy = x0 + (w - dw) // 2, y0 + (h - dh) // 2
-        img[oy:oy + dh, ox:ox + dw] = self.boost(cv2.resize(f, (dw, dh), interpolation=cv2.INTER_AREA))
+        live = apply_flat(cv2.resize(self.small_frame(), (dw, dh), interpolation=cv2.INTER_AREA), self.st.cflat.flat())
+        img[oy:oy + dh, ox:ox + dw] = self.boost(live)
         col = self.state_color()
         cv2.rectangle(img, (ox, oy), (ox + dw - 1, oy + dh - 1), col, 3)
         cx, cy = ox + dw // 2, oy + dh // 2
@@ -306,27 +368,42 @@ class UI:
                     L = min(dist * s, 0.45 * min(dw, dh))
                     tip = (int(cx + d[0] / dist * L), int(cy + d[1] / dist * L))
                     cv2.arrowedLine(img, (cx, cy), tip, YELLOW, 3, cv2.LINE_AA, tipLength=0.15)
-                cv2.putText(img, f"next r{cell[0]} c{cell[1]}: move {d[0]:+.0f}, {d[1]:+.0f} px",
-                            (ox + 10, oy + 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, YELLOW, 2, cv2.LINE_AA)
+                self.tx.put(f"next r{cell[0]} c{cell[1]}: move {d[0]:+.0f}, {d[1]:+.0f} px",
+                            (ox + 14, oy + 12), 20, YELLOW, bold=True, anchor="lt", box=True)
             if st.tracker.state != Tracker.LOCKED:
-                cv2.putText(img, "LOST - move back to the red frame on the stitch", (ox + 10, oy + dh - 16),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, RED, 2, cv2.LINE_AA)
-            elif st.tracker.disagree_count >= 5:
-                cv2.putText(img, "POSSIBLE SLIP - coarse features disagree; check the stitch", (ox + 10, oy + dh - 16),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, YELLOW, 2, cv2.LINE_AA)
+                msg, mcol = "LOST - move back to the red frame on the stitch", RED
+            elif st.tracker.disagree_count >= 10:
+                msg, mcol = "POSSIBLE SLIP - check the stitch", YELLOW
             elif self.too_fast():
-                cv2.putText(img, "TOO FAST - tracking may slip a row", (ox + 10, oy + dh - 16),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, YELLOW, 2, cv2.LINE_AA)
-            elif st.speed_pps > self.args.max_speed:
-                cv2.putText(img, "slow down to capture", (ox + 10, oy + dh - 16),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, YELLOW, 2, cv2.LINE_AA)
+                msg, mcol = "TOO FAST - tracking may slip a row", YELLOW
+            elif self.args.avg > 1 and st.hold is None and st.grid.nearest_uncaptured(
+                    st.tracker.pos, self.args.tol * min(st.grid.sx, st.grid.sy)) is not None:
+                msg, mcol = "on a dot - hold still to capture", YELLOW
+            elif self.args.avg <= 1 and st.speed_pps > self.args.max_speed:
+                msg, mcol = "slow down to capture", YELLOW
+            else:
+                msg = None
+            if msg:
+                self.tx.put(msg, (ox + 14, oy + dh - 16), 22, mcol, bold=True, box=True)
+            h = st.hold
+            if h is not None and h["n"] > 0:
+                frac = min(1.0, h["n"] / self.args.avg)
+                bw = int(dw * 0.5)
+                bx, by = ox + (dw - bw) // 2, oy + dh // 2 + 60
+                cv2.rectangle(img, (bx - 2, by - 2), (bx + bw + 2, by + 26), (20, 20, 20), -1)
+                cv2.rectangle(img, (bx, by), (bx + int(bw * frac), by + 24), GREEN, -1)
+                cv2.rectangle(img, (bx, by), (bx + bw, by + 24), WHITE, 1)
+                self.tx.put(f"hold still  {h['n']}/{self.args.avg}", (bx + bw // 2, by + 12), 16, WHITE,
+                            bold=True, anchor="mm", box=False)
 
     def draw_mosaic(self, img, x0, y0, w, h):
         st = self.st
         cv2.rectangle(img, (x0, y0), (x0 + w - 1, y0 + h - 1), (60, 60, 60), 1)
         if not st.active and st.disp.data is None:
-            cv2.putText(img, "Press Start [S] at the first (top-left) tile, then move right.",
-                        (x0 + 20, y0 + 40), cv2.FONT_HERSHEY_SIMPLEX, 0.7, WHITE, 1, cv2.LINE_AA)
+            self.tx.put("Move the stage around a little (learns vignetting/dust), then put the first",
+                        (x0 + 20, y0 + 20), 18, WHITE, anchor="lt")
+            self.tx.put("(top-left) tile in view and press Start [S]. Then move right.",
+                        (x0 + 20, y0 + 46), 18, WHITE, anchor="lt")
             return
         g = st.grid
         cells = g.order(extra_rows=1)
@@ -350,7 +427,7 @@ class UI:
         fx, fy = int((pos[0] - bx0) * s), int((pos[1] - by0) * s)
         fw, fh = int(st.fw * s), int(st.fh * s)
         if fw > 2 and fh > 2:
-            live = cv2.resize(self.frame, (fw, fh), interpolation=cv2.INTER_AREA)
+            live = apply_flat(cv2.resize(self.small_frame(), (fw, fh), interpolation=cv2.INTER_AREA), st.cflat.flat())
             ax0, ay0, ax1, ay1 = max(0, fx), max(0, fy), min(vw, fx + fw), min(vh, fy + fh)
             if ax1 > ax0 and ay1 > ay0:
                 roi = view[ay0:ay1, ax0:ax1]
@@ -376,6 +453,10 @@ class UI:
                 cv2.circle(img, q, max(3, int(tol)), YELLOW, 1, cv2.LINE_AA)
             else:
                 cv2.circle(img, q, 4, GREY, 1, cv2.LINE_AA)
+            h = st.hold
+            if h is not None and h["cell"] == c and h["n"] > 0:  # averaging progress ring at this dot
+                r = max(12, int(self.args.tol * min(g.sx, g.sy) * s))
+                cv2.ellipse(img, q, (r, r), -90, 0, 360 * min(1.0, h["n"] / self.args.avg), GREEN, 4, cv2.LINE_AA)
         col = self.state_color()
         cv2.rectangle(img, (ox + fx, oy + fy), (ox + fx + fw, oy + fy + fh), col, 2)
         cv2.drawMarker(img, P(pos), col, cv2.MARKER_CROSS, 14, 2)
@@ -386,17 +467,17 @@ class UI:
         line1 = (f"{'ACTIVE' if st.active else 'idle'}  {tr.state if st.active else ''}  psr {tr.last_psr:4.1f} / mosaic {tr.last_abs_psr:4.1f}"
                  f"  speed {st.speed_pps:5.0f} px/s  pos ({tr.pos[0]:.0f}, {tr.pos[1]:.0f})"
                  f"  cam {getattr(self.src, 'fps', 0):.0f} fps  ui {self.ui_fps:.0f} fps  {self.src.info()}")
-        cv2.putText(img, line1, (8, y0 + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, WHITE, 1, cv2.LINE_AA)
+        self.tx.put(line1, (8, y0 + 4), 14, WHITE, anchor="lt")
         if w is not None:
             free = w.free_bytes()
             gb = w.bytes / 1024 ** 3
             line2 = (f"tiles {len(w.meta['tiles'])} (pending {w.pending})  saved {gb:.2f} GB"
                      f"  free {free / 1024 ** 3 if free else 0:.0f} GB  grid {st.grid.ncols or '?'} x {st.grid.nrows or '?'}  -> {w.dir}")
             col = RED if w.over_limit() else WHITE
-            cv2.putText(img, line2, (8, y0 + 40), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 1, cv2.LINE_AA)
+            self.tx.put(line2, (8, y0 + 24), 14, col, anchor="lt")
             if w.over_limit():
-                cv2.putText(img, f"WARNING: saves exceed {self.args.warn_gb:g} GB", (self.W - 380, y0 + 40),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, RED, 2, cv2.LINE_AA)
+                self.tx.put(f"WARNING: saves exceed {self.args.warn_gb:g} GB", (self.W - 8, y0 + 24), 16, RED,
+                            bold=True, anchor="rt")
             while len(w.errors) > self._errs_logged:
                 log.error("save failed: " + w.errors[self._errs_logged])
                 self._errs_logged += 1
@@ -409,13 +490,12 @@ class UI:
         x0, x1, y1 = 4, self.W - 4, self.H - 4
         cv2.rectangle(img, (x0, y0), (x1, y1), (18, 18, 18), -1)
         cv2.rectangle(img, (x0, y0), (x1, y1), (60, 60, 60), 1)
-        lh = 17
+        lh = 18
         n = max(1, (y1 - y0 - 6) // lh)
         for i, (t, lvl, text) in enumerate(logmod.lines(n)):
             col = RED if lvl >= logging.ERROR else YELLOW if lvl >= logging.WARNING else (200, 200, 200)
             stamp = time.strftime("%H:%M:%S", time.localtime(t))
-            cv2.putText(img, f"{stamp}  {text}"[:220], (x0 + 6, y0 + 14 + i * lh), cv2.FONT_HERSHEY_SIMPLEX,
-                        0.45, col, 1, cv2.LINE_AA)
+            self.tx.put(f"{stamp}  {text}"[:220], (x0 + 6, y0 + 4 + i * lh), 13, col, anchor="lt")
 
     def render(self):
         img = np.full((self.H, self.W, 3), 30, np.uint8)
@@ -425,7 +505,7 @@ class UI:
         self.draw_live(img, 4, top + 4, lw - 8, bot - top - 8)
         self.draw_mosaic(img, lw, top + 4, self.W - lw - 4, bot - top - 8)
         self.draw_status(img, bot)
-        return img
+        return self.tx.flush(img)
 
     def run(self):
         last_idx = -1
@@ -443,9 +523,12 @@ class UI:
                 self._icon_set = True
                 set_window_icon(self.win)
             try:
+                # Render at the window's real size: letting OpenCV stretch a fixed-size image to
+                # the window squashed the text (non-uniform scaling) and blurred it.
                 _, _, ww, wh = cv2.getWindowImageRect(self.win)
-                if ww > 0 and wh > 0:
-                    self._last_scale = (self.W / ww, self.H / wh)
+                if ww >= 800 and wh >= 500 and (ww, wh) != (self.W, self.H):
+                    self.W, self.H = ww, wh
+                self._last_scale = (self.W / ww, self.H / wh) if ww > 0 and wh > 0 else (1, 1)
             except cv2.error:
                 pass
             k = cv2.waitKeyEx(1)
@@ -542,8 +625,9 @@ def parse_args(argv=None):
     p.add_argument("--rows-up", action="store_true", help="serpentine rows go up instead of down")
     p.add_argument("--exposure", type=float, default=None,
                    help="camera exposure, ms (default: auto-expose at launch, then lock; keep < ~30 for tracking)")
+    p.add_argument("--no-mirror", action="store_true", help="don't flip the camera image left-right")
     p.add_argument("--green", action="store_true", help="track on the green channel instead of the max-contrast colour mix")
-    p.add_argument("--no-flat", action="store_true", help="disable flat-field (dust/vignetting) learning")
+    p.add_argument("--no-flat", action="store_true", help="disable the tracker's flat-field (vignetting) learning")
     p.add_argument("--no-stretch", action="store_true", help="start with display contrast boost off (toggle: C)")
     p.add_argument("--gain", type=float, default=None, help="camera global gain")
     p.add_argument("--keep-settings", action="store_true", help="don't touch camera exposure/gain")
@@ -553,7 +637,10 @@ def parse_args(argv=None):
     p.add_argument("--radius", type=float, default=None, help="search radius in tracking px (default: 0.4 x pattern pitch)")
     p.add_argument("--min-psr", type=float, default=7.0, help="min correlation peak-to-sidelobe ratio to trust a match")
     p.add_argument("--tol", type=float, default=0.2, help="capture when within this fraction of a step from a dot")
-    p.add_argument("--max-speed", type=float, default=800, help="only capture below this speed, full px/s")
+    p.add_argument("--max-speed", type=float, default=800, help="(--avg 1 only) capture below this speed, full px/s")
+    p.add_argument("--avg", type=int, default=16, help="frames averaged per tile while you hold still on a dot (1 = off)")
+    p.add_argument("--hold-speed", type=float, default=60, help="'holding still' means slower than this, full px/s")
+    p.add_argument("--hold-px", type=float, default=4, help="restart averaging if the view drifts more than this, px")
     p.add_argument("--preview-scale", type=float, default=0.12, help="scale of the on-screen stitch")
     p.add_argument("--warn-gb", type=float, default=4.0, help="warn when a session's saved tiles exceed this")
     p.add_argument("--window", default="1600x960")
@@ -583,8 +670,10 @@ def set_window_icon(title):
 def splash(args, text):
     w, h = (int(v) for v in args.window.lower().split("x"))
     img = np.full((h, w, 3), 30, np.uint8)
-    cv2.putText(img, "tucsen-stitcher", (40, h // 2 - 30), cv2.FONT_HERSHEY_SIMPLEX, 1.6, WHITE, 2, cv2.LINE_AA)
-    cv2.putText(img, text, (44, h // 2 + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.8, GREY, 1, cv2.LINE_AA)
+    tx = TextLayer()
+    tx.put("tucsen-stitcher", (40, h // 2 - 30), 44, WHITE, bold=True)
+    tx.put(text, (44, h // 2 + 20), 22, GREY)
+    tx.flush(img)
     cv2.namedWindow("tucsen-stitcher", cv2.WINDOW_NORMAL)
     cv2.resizeWindow("tucsen-stitcher", w, h)
     cv2.imshow("tucsen-stitcher", img)
@@ -593,6 +682,12 @@ def splash(args, text):
 
 
 def main(argv=None):
+    try:  # same ID as the Start Menu shortcut, so the window groups with the pinned taskbar icon
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("jjbel.tucsen-stitcher")
+    except Exception:
+        pass
     args = parse_args(argv)
     logmod.setup(os.path.abspath(args.out))
     if args.source == "sim":
@@ -611,7 +706,7 @@ def main(argv=None):
         splash(args, "Opening camera and settling exposure...")
         try:
             src = CameraSource(exposure_ms=args.exposure, gain=args.gain, rgb=not args.bgr, dll_dir=args.dll_dir,
-                               keep_settings=args.keep_settings)
+                               keep_settings=args.keep_settings, mirror=not args.no_mirror)
         except Exception as e:
             log.exception("camera open failed")
             cv2.destroyAllWindows()
