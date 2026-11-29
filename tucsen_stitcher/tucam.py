@@ -209,8 +209,10 @@ class TUCam:
             raise TUCamError(f"TUCAM_Cap_Start failed (0x{r:08x})")
         self.running = True
 
-    def read(self, timeout_ms: int = 1000) -> np.ndarray | None:
-        """Wait for the next frame; returns a copy (H, W, 3) BGR or (H, W) gray, uint8 or uint16."""
+    def read(self, timeout_ms: int = 1000, copy: bool = True) -> np.ndarray | None:
+        """Wait for the next frame; returns (H, W, 3) or (H, W), uint8 or uint16 (channel order as
+        delivered: RGB on this camera). copy=False returns a view of the SDK buffer, valid only until
+        the next read()."""
         f = self.frame
         f.ucFormatGet = TUFRM_FMT_USUAL
         if self.dll.TUCAM_Buf_WaitForFrame(self.h, byref(f), timeout_ms) != TUCAMRET_SUCCESS:
@@ -222,7 +224,7 @@ class TUCam:
         arr = np.frombuffer(raw, dtype=np.uint8 if eb == 1 else np.uint16, count=n // eb)
         arr = arr.reshape(h, step // eb)[:, : w * ch]
         img = arr.reshape(h, w, ch) if ch > 1 else arr.reshape(h, w)
-        return img.copy()
+        return img.copy() if copy else img
 
     def stop(self):
         if self.running:

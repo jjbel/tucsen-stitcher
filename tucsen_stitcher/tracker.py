@@ -52,7 +52,9 @@ class Preproc:
         self.moving = moving
         if not moving:
             return
-        ratio = small / (cv2.GaussianBlur(small, (0, 0), 0.03 * self.size[0]) + 1.0)
+        # learned at 1/4 size: it's low-pass anyway, and the big blur at full tracking size cost ~8 ms
+        q = cv2.resize(small, (self.size[0] // 4, self.size[1] // 4), interpolation=cv2.INTER_AREA)
+        ratio = q / (cv2.GaussianBlur(q, (0, 0), 0.03 * q.shape[1]) + 1.0)
         self.flat_n += 1
         if self.flat is None:
             self.flat = ratio.copy()
@@ -66,7 +68,8 @@ class Preproc:
             # Keep only the large-scale part (vignetting / illumination). On periodic samples the
             # running average never fully cancels the pattern itself, and dividing a residual
             # lattice out would bias every match towards zero shift.
-            self._flat_s = cv2.GaussianBlur(self.flat, (0, 0), 0.06 * self.size[0])
+            fs = cv2.GaussianBlur(self.flat, (0, 0), 0.06 * self.flat.shape[1])
+            self._flat_s = cv2.resize(fs, self.size, interpolation=cv2.INTER_LINEAR)
             self._flat_n_used = self.flat_n
         return small / np.maximum(self._flat_s, 0.2)
 
@@ -94,9 +97,15 @@ class Preproc:
         self.weights = w.astype(np.float32)
         return self.weights, float(np.sqrt(vals[-1] / max(vals[0], 1e-6)))
 
+    def small_colour(self, frame):
+        """Frame at tracking size (no-op if it already is): callers downscale once per frame and share it."""
+        if frame.shape[1] == self.size[0] and frame.shape[0] == self.size[1]:
+            return frame
+        return cv2.resize(frame, self.size, interpolation=cv2.INTER_AREA)
+
     def gray_small(self, frame):
         if frame.ndim == 3:
-            small = cv2.resize(frame, self.size, interpolation=cv2.INTER_AREA)
+            small = self.small_colour(frame)
             if self.weights is None:
                 return small[..., 1].astype(np.float32)  # green: best SNR on Bayer sensors
             g = small.astype(np.float32) @ self.weights
@@ -107,7 +116,9 @@ class Preproc:
         return cv2.resize(g, self.size, interpolation=cv2.INTER_AREA).astype(np.float32)
 
     def highpass(self, small):
-        hp = small - cv2.GaussianBlur(small, (0, 0), self.hp_sigma)
+        # two box filters ~ Gaussian (variance k^2/6 for two passes): much cheaper than GaussianBlur
+        k = max(3, int(round(np.sqrt(6.0) * self.hp_sigma)) | 1)
+        hp = small - cv2.blur(cv2.blur(small, (k, k)), (k, k))
         hp = cv2.GaussianBlur(hp, (0, 0), 1.0)  # denoise (faint samples are noise-limited)
         return hp
 
@@ -142,8 +153,7 @@ def correlate(cur, ref, window, cur_mask=None, ref_mask=None, beta=0.85):
     A = cv2.dft(cur * wc, flags=cv2.DFT_COMPLEX_OUTPUT)
     B = cv2.dft(ref * wr, flags=cv2.DFT_COMPLEX_OUTPUT)
     R = cv2.mulSpectrums(A, B, 0, conjB=True)
-    mag = cv2.magnitude(R[..., 0], R[..., 1])
-    mag = np.power(mag + 1e-6, beta)
+    mag = cv2.pow(cv2.magnitude(R[..., 0], R[..., 1]) + 1e-6, beta)  # numpy power was ~4 ms
     R[..., 0] /= mag
     R[..., 1] /= mag
     r = cv2.idft(R, flags=cv2.DFT_SCALE | cv2.DFT_REAL_OUTPUT)
@@ -380,7 +390,10 @@ class Tracker:
         # absolute correction against stitched tiles (prevents drift, allows re-acquisition)
         self.last_abs_psr = 0.0
         abs_ok = False
-        if mosaic_ref is not None:
+        self._n_upd = getattr(self, "_n_upd", 0) + 1
+        # every 3rd frame while locked (a second full correlation per frame halved the tracking rate);
+        # every frame while lost, to re-acquire quickly
+        if mosaic_ref is not None and (not ok or self._n_upd % 3 == 0):
             ref = mosaic_ref(self.pos, (self.tw, self.th))
             if ref is not None:
                 rimg, rmask = ref

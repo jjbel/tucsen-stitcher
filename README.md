@@ -51,7 +51,11 @@ To pin it to the taskbar, right-click the shortcut and choose **Pin to taskbar**
 A warning appears when a session's tiles exceed 4 GB (`--warn-gb`).
 
 Useful options: `--overlap 0.3`, `--avg 16`, `--exposure <ms>` (default: auto once, then locked),
-`--no-mirror`, `--bgr`, `--out DIR`. See `python -m tucsen_stitcher --help`.
+`--no-mirror`, `--bgr`, `--out DIR`, `--ui-fps 15`. See `python -m tucsen_stitcher --help`.
+
+Camera, tracking and drawing run on separate threads. On an i5-7500 that gives a 39 fps camera
+and 14 fps tracking and display; the status line shows the live rates. The safe stage speed is
+about 0.4 × the pattern pitch per tracked frame (≈1200 px/s for a 210 px pitch).
 
 ## How it avoids row slips
 

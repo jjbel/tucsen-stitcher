@@ -8,6 +8,8 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import queue
+import threading
 import sys
 import time
 
@@ -49,13 +51,16 @@ class Stitcher:
         self.hold = None  # hold-still averaging state at a dot
         self.last_t = time.time()
         self.speed_pps = 0.0
+        # guards grid / display canvas: written by the tracking thread, read by the UI thread
+        self.lock = threading.RLock()
         self.new_session()
 
     def new_session(self):
-        self.grid = SerpentineGrid(self.fw, self.fh, self.args.overlap, row_sign=-1 if self.args.rows_up else 1)
-        self.disp = GrowCanvas(self.preview_scale, channels=3)
-        self.ref = GrowCanvas(self.tracker.s, channels=0, dtype=np.float32)
-        self.extra = 0
+        with self.lock:
+            self.grid = SerpentineGrid(self.fw, self.fh, self.args.overlap, row_sign=-1 if self.args.rows_up else 1)
+            self.disp = GrowCanvas(self.preview_scale, channels=3)
+            self.ref = GrowCanvas(self.tracker.s, channels=0, dtype=np.float32)
+            self.extra = 0
 
     def say(self, text, color=WHITE):
         lvl = logging.ERROR if color == RED else logging.WARNING if color == YELLOW else logging.INFO
@@ -132,12 +137,15 @@ class Stitcher:
         dt = max(1e-3, now - self.last_t)
         self.last_t = now
         self._fn += 1
+        # one downscale per frame, shared by tracking and flat-field learning (full-frame resizes
+        # were a big part of the per-frame cost)
+        small = self.tracker.pre.small_colour(frame)
         if not self.active:
-            self.tracker.observe(frame)  # learn flat-field (dust/vignetting) while positioning
-            self._learn_flat(frame)
+            self.tracker.observe(small)  # learn flat-field (dust/vignetting) while positioning
+            self._learn_flat(small)
             return
-        self.tracker.update(frame, mosaic_ref=self.ref_crop if self.ref.data is not None else None)
-        self._learn_flat(frame)
+        self.tracker.update(small, mosaic_ref=self.ref_crop if self.ref.data is not None else None)
+        self._learn_flat(small)
         self.speed_pps = 0.7 * self.speed_pps + 0.3 * (self.tracker.speed / dt)
         if self.tracker.state != Tracker.LOCKED or self.tracker.good_count < 2:
             return
@@ -188,17 +196,92 @@ class Stitcher:
             rec = self.writer.meta["tiles"][-1]
         else:
             rec = self.writer.add_tile(frame, rec)
-        if cell is not None:
-            self.grid.captured[cell] = rec
         ps = self.preview_scale
         small = cv2.resize(frame, (max(1, int(self.fw * ps)), max(1, int(self.fh * ps))), interpolation=cv2.INTER_AREA)
-        self.disp.paste(apply_flat(small, self.cflat.flat()), pos[0], pos[1])
+        small = apply_flat(small, self.cflat.flat())
+        with self.lock:
+            if cell is not None:
+                self.grid.captured[cell] = rec
+            self.disp.paste(small, pos[0], pos[1])
         pre = self.tracker.pre
         hp = pre.highpass(pre.corrected(frame))
         hp /= hp.std() + 1e-6
         self.ref.paste(hp, pos[0], pos[1])
         if self.grid.done():
             self.say("Grid complete. Press S to stop and save.", GREEN)
+
+
+# ---------------------------------------------------------------------------
+# Tracking thread
+# ---------------------------------------------------------------------------
+class Worker(threading.Thread):
+    """Runs Stitcher.process on every new frame, off the UI thread.
+
+    OpenCV/numpy release the GIL in the heavy calls, so tracking and drawing overlap. All Stitcher
+    mutations (start/stop/row/flip/extra tile) are queued here as commands so only this thread
+    writes tracker/grid/canvases; the UI reads them, taking Stitcher.lock for the canvases/grid.
+    """
+
+    def __init__(self, st, src):
+        super().__init__(daemon=True, name="tracker")
+        self.st, self.src = st, src
+        self.cmds = queue.Queue()
+        self.frame = None  # frame most recently processed
+        self.fps = 0.0
+        self.ms = 0.0  # processing time per frame
+        self._stop_evt = threading.Event()
+
+    def post(self, *cmd):
+        self.cmds.put(cmd)
+
+    def stop(self):
+        self._stop_evt.set()
+        self.join(timeout=30)
+
+    def _do(self, cmd):
+        st, name = self.st, cmd[0]
+        if name == "start":
+            if st.active:
+                st.stop()
+            elif self.frame is not None:
+                st.start(self.frame, cmd[1])
+        elif name == "row":
+            st.set_row_length()
+        elif name == "flip":
+            st.flip_rows()
+        elif name == "snap":
+            if st.active and self.frame is not None:
+                st.capture(self.frame, None)
+                st.say("Extra tile captured")
+        elif name == "overlap":
+            st.grid.set_overlap(cmd[1])
+
+    def run(self):
+        last, t0, n = -1, time.time(), 0
+        while not self._stop_evt.is_set():
+            try:
+                while not self.cmds.empty():
+                    self._do(self.cmds.get_nowait())
+                frame, idx = self.src.latest()
+                if idx == last:
+                    time.sleep(0.002)
+                    continue
+                last = idx
+                self.frame = frame
+                t = time.perf_counter()
+                self.st.process(frame)
+                self.ms = 0.8 * self.ms + 0.2 * (time.perf_counter() - t) * 1000
+                n += 1
+                if time.time() - t0 > 1:
+                    self.fps = n / (time.time() - t0)
+                    t0, n = time.time(), 0
+            except Exception:
+                log.exception("tracking thread error (continuing)")
+                time.sleep(0.2)
+        try:
+            self.st.stop()
+        except Exception:
+            log.exception("stop failed")
 
 
 # ---------------------------------------------------------------------------
@@ -227,24 +310,19 @@ class UI:
         cv2.namedWindow(self.win, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(self.win, w, h)
         cv2.setMouseCallback(self.win, self.on_mouse)
+        self.worker = Worker(self.st, source)
+        # The camera source buffers frames on its own thread, so the UI can show the newest frame;
+        # the simulator advances on every latest() call, so there the UI shows the worker's frame.
+        self.live_src = hasattr(source, "cam")
 
     # actions ---------------------------------------------------------------
     def act(self, name):
         st = self.st
         if name == "start":
-            if st.active:
-                st.stop()
-            else:
-                meta = dict(source=self.args.source, camera=getattr(self.src, "info", lambda: "")())
-                st.start(self.frame, meta)
-        elif name == "row":
-            st.set_row_length()
-        elif name == "flip":
-            st.flip_rows()
-        elif name == "snap":
-            if st.active:
-                st.capture(self.frame, None)
-                st.say("Extra tile captured")
+            meta = dict(source=self.args.source, camera=getattr(self.src, "info", lambda: "")())
+            self.worker.post("start", meta)
+        elif name in ("row", "flip", "snap"):
+            self.worker.post(name)
         elif name == "exp-":
             self.src.exposure_scale(1 / 1.25)
         elif name == "exp+":
@@ -265,7 +343,7 @@ class UI:
                 st.say("Overlap can only be changed before Start", RED)
             else:
                 self.args.overlap = float(np.clip(self.args.overlap + (0.05 if name == "ov+" else -0.05), 0.1, 0.7))
-                st.grid.set_overlap(self.args.overlap)
+                self.worker.post("overlap", self.args.overlap)
                 st.say(f"Overlap {self.args.overlap:.2f}")
         elif name == "stretch":
             self.stretch = not self.stretch
@@ -297,7 +375,7 @@ class UI:
         were a large part of the render time)."""
         if getattr(self, "_sf_id", None) != id(self.frame):
             f = self.frame
-            w = min(f.shape[1], 800)
+            w = min(f.shape[1], 768)  # 3072/4: integer factor -> fast INTER_AREA path
             self._sf = cv2.resize(f, (w, int(round(f.shape[0] * w / f.shape[1]))), interpolation=cv2.INTER_AREA)
             self._sf_id = id(self.frame)
         return self._sf
@@ -466,7 +544,8 @@ class UI:
         w = st.writer
         line1 = (f"{'ACTIVE' if st.active else 'idle'}  {tr.state if st.active else ''}  psr {tr.last_psr:4.1f} / mosaic {tr.last_abs_psr:4.1f}"
                  f"  speed {st.speed_pps:5.0f} px/s  pos ({tr.pos[0]:.0f}, {tr.pos[1]:.0f})"
-                 f"  cam {getattr(self.src, 'fps', 0):.0f} fps  ui {self.ui_fps:.0f} fps  {self.src.info()}")
+                 f"  cam {getattr(self.src, 'fps', 0):.0f} fps  track {self.worker.fps:.0f} fps ({self.worker.ms:.0f} ms)"
+                 f"  ui {self.ui_fps:.0f} fps  {self.src.info()}")
         self.tx.put(line1, (8, y0 + 4), 14, WHITE, anchor="lt")
         if w is not None:
             free = w.free_bytes()
@@ -502,21 +581,23 @@ class UI:
         self.draw_toolbar(img)
         top, bot = self.TOOLBAR, self.H - self.STATUS
         lw = int(self.W * 0.42)
-        self.draw_live(img, 4, top + 4, lw - 8, bot - top - 8)
-        self.draw_mosaic(img, lw, top + 4, self.W - lw - 4, bot - top - 8)
+        # The tracking thread holds this lock only briefly (tile paste / new session), so taking it
+        # for the whole drawing pass is cheap and keeps grid dicts and canvases consistent.
+        with self.st.lock:
+            self.draw_live(img, 4, top + 4, lw - 8, bot - top - 8)
+            self.draw_mosaic(img, lw, top + 4, self.W - lw - 4, bot - top - 8)
         self.draw_status(img, bot)
         return self.tx.flush(img)
 
     def run(self):
-        last_idx = -1
         self.ui_fps = 0.0
         t0, n = time.time(), 0
+        self.worker.start()
         while not self.quit:
-            frame, idx = self.src.latest()
-            if idx != last_idx:
-                self.frame = frame
-                self.st.process(frame)
-                last_idx = idx
+            if self.live_src:
+                self.frame = self.src.latest()[0]
+            elif self.worker.frame is not None:
+                self.frame = self.worker.frame
             img = self.render()
             cv2.imshow(self.win, img)
             if not getattr(self, "_icon_set", False):
@@ -531,7 +612,10 @@ class UI:
                 self._last_scale = (self.W / ww, self.H / wh) if ww > 0 and wh > 0 else (1, 1)
             except cv2.error:
                 pass
-            k = cv2.waitKeyEx(1)
+            # cap the UI rate: drawing faster than ~15 fps only steals CPU from tracking (4 cores here)
+            spare = 1.0 / self.args.ui_fps - (time.time() - getattr(self, "_frame_t", 0))
+            k = cv2.waitKeyEx(max(1, int(spare * 1000)))
+            self._frame_t = time.time()
             if k != -1:
                 if hasattr(self.src, "key") and self.src.key(k):
                     pass
@@ -543,7 +627,7 @@ class UI:
             if time.time() - t0 > 1:
                 self.ui_fps = n / (time.time() - t0)
                 t0, n = time.time(), 0
-        self.st.stop()
+        self.worker.stop()  # also stops/saves an active session, on the worker thread
         cv2.destroyAllWindows()
 
 
@@ -633,7 +717,8 @@ def parse_args(argv=None):
     p.add_argument("--keep-settings", action="store_true", help="don't touch camera exposure/gain")
     p.add_argument("--bgr", action="store_true", help="camera already delivers BGR (swap colours if they look wrong)")
     p.add_argument("--dll-dir", default=None, help="folder containing TUCam.dll")
-    p.add_argument("--track-width", type=int, default=640, help="frame width used for tracking")
+    p.add_argument("--track-width", type=int, default=768,
+                   help="frame width used for tracking (768 = 3072/4: fast integer resize and FFT-friendly 768x512)")
     p.add_argument("--radius", type=float, default=None, help="search radius in tracking px (default: 0.4 x pattern pitch)")
     p.add_argument("--min-psr", type=float, default=7.0, help="min correlation peak-to-sidelobe ratio to trust a match")
     p.add_argument("--tol", type=float, default=0.2, help="capture when within this fraction of a step from a dot")
@@ -644,6 +729,7 @@ def parse_args(argv=None):
     p.add_argument("--preview-scale", type=float, default=0.12, help="scale of the on-screen stitch")
     p.add_argument("--warn-gb", type=float, default=4.0, help="warn when a session's saved tiles exceed this")
     p.add_argument("--window", default="1600x960")
+    p.add_argument("--ui-fps", type=float, default=15, help="max UI redraw rate (leaves CPU for tracking)")
     return p.parse_args(argv)
 
 

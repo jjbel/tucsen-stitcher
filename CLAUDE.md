@@ -76,12 +76,21 @@ for whoever works on the code next. **Keep it up to date** (pitfalls, decisions,
 ## Performance (measured, full-res 3072x2048, this PC)
 
 - Camera: ~39 fps at <=20 ms exposure. App loop was ~5 fps: tracking 85 ms + render 106 ms.
-- Fixes so far: cached text masks instead of a full-frame Pillow round trip (-50 ms), one shared
-  ~800 px downscale for display (-15 ms), flat smoothing refreshed every 25 updates. Now ~10 fps
-  (track 66 ms, render 36 ms). Big remaining costs: GaussianBlur (hp + coarse), full-res resize
-  to tracking size, two FFT correlations per frame.
-- Next steps if needed: run tracking on its own thread (OpenCV releases the GIL), ask the camera
-  for a binned stream for tracking and full-res only on capture, or a Rust/C++ core.
+- Fixes: cached text masks instead of a full-frame Pillow round trip (-50 ms), one shared
+  downscale for display, flat smoothing refreshed every 25 updates -> ~10 fps single-threaded.
+- **Threads** (v0.3): camera thread / tracking thread (`Worker`, owns all Stitcher mutations; UI
+  posts commands) / UI thread (reads under `Stitcher.lock`, capped by `--ui-fps 15`).
+  Measured on the i5-7500 (4 cores, no HT): camera 39 fps, tracking 14 fps (59 ms), UI 14 fps.
+- Pitfalls found while threading (all measured on the real camera):
+  - Camera thread doing copy + `[..., ::-1]` + flip + ascontiguousarray in numpy capped the camera
+    at ~12 fps. Now: copy only when the previous frame was consumed; RGB->BGR + mirror lazily in
+    `latest()` with two OpenCV calls.
+  - Tracking width 640 -> 768 (3072/4): integer-factor INTER_AREA fast path and 768x512 FFTs (640
+    gave 427 rows, a bad FFT size). `np.power` in correlate -> `cv2.pow`.
+  - Mosaic re-registration every 3rd frame while locked (every frame while lost).
+  - Standalone tracking is ~46 ms/frame; threaded it's ~60-75 ms because of GIL contention with
+    the UI. Next step if more speed is needed: tracking in a separate *process* (shared memory for
+    the 768x512 frames), or a compiled core.
 
 ## UI
 

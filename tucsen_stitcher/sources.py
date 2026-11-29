@@ -50,41 +50,57 @@ class CameraSource:
 
             log.info(f"camera {first.shape[1]}x{first.shape[0]}: auto exposure settled at {e:.2f} ms -> locked at "
                      f"{self.cam.exposure_ms:.2f} ms")
-        self.shape = first.shape
         self._frame, self._idx = self._fix(first), 1
+        self.shape = self._frame.shape
+        self._raw, self._raw_idx = None, 1
         self._lock = threading.Lock()
+        self._conv_lock = threading.Lock()
         self._stop = False
         self.fps = 0.0
         self._t = threading.Thread(target=self._run, daemon=True)
         self._t.start()
 
     def _fix(self, img):
+        """SDK buffer (RGB, mirrored) -> new contiguous BGR array. Two OpenCV passes, which release the
+        GIL; the earlier numpy version (copy + [..., ::-1] + flip + ascontiguousarray) made the camera
+        thread the bottleneck (~12 fps instead of ~39)."""
         if img.dtype == np.uint16:
             img = (img >> 8).astype(np.uint8)
-        if img.ndim == 3 and self.rgb:
-            img = img[..., ::-1]
         if img.ndim == 2:
-            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+            out = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        elif self.rgb:
+            out = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+        else:
+            out = img.copy()
         if self.mirror:
-            img = cv2.flip(img, 1)
-        return np.ascontiguousarray(img)
+            out = cv2.flip(out, 1)
+        return out
 
     def _run(self):
         t0, n = time.time(), 0
         while not self._stop:
-            img = self.cam.read(1000)
+            img = self.cam.read(1000, copy=False)
             if img is None:
                 continue
-            img = self._fix(img)
+            # Colour swap + mirror happen lazily in latest(). Only copy a frame once the previous one
+            # was consumed: copying every frame at 30+ fps (18 MB each) starved the tracking thread.
+            if self._raw is not None and self._raw_idx != self._idx:
+                n += 1
+                continue
+            raw = img.copy()
             with self._lock:
-                self._frame, self._idx = img, self._idx + 1
+                self._raw, self._raw_idx = raw, self._raw_idx + 1
             n += 1
             if time.time() - t0 > 1.0:
                 self.fps = n / (time.time() - t0)
                 t0, n = time.time(), 0
 
     def latest(self):
-        with self._lock:
+        with self._conv_lock:  # tracking and UI threads both call this; convert each frame once
+            with self._lock:
+                raw, ridx = self._raw, self._raw_idx
+            if raw is not None and ridx != self._idx:
+                self._frame, self._idx = self._fix(raw), ridx
             return self._frame, self._idx
 
     # camera controls
