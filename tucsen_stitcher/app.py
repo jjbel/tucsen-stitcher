@@ -45,8 +45,17 @@ class Stitcher:
         self.writer = None
         self.cflat = FlatField()
         self._flat_latest = os.path.join(args.out, "flat_latest.npy")
-        if self.cflat.load(self._flat_latest):
-            log.info("flat-field: warm start from flat_latest.npy (keeps learning while the stage moves)")
+        self._flat_cal = os.path.join(args.out, "flat_calibrated.npy")
+        self.cal = None  # flat-field calibration in progress
+        if os.path.exists(self._flat_cal):
+            try:
+                self.cflat.set_calibrated(np.load(self._flat_cal))
+                stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(self._flat_cal)))
+                log.info(f"flat-field: using calibration from {stamp} (press L over empty wafer to redo)")
+            except Exception:
+                log.exception("could not load flat_calibrated.npy")
+        elif self.cflat.load(self._flat_latest):
+            log.info("flat-field: warm start from flat_latest.npy (better: press L over empty wafer to calibrate)")
         self._fn = 0
         self.hold = None  # hold-still averaging state at a dot
         self.last_t = time.time()
@@ -100,7 +109,11 @@ class Stitcher:
             if b:
                 img, _ = self.disp.view(*b)
                 cv2.imwrite(os.path.join(w.dir, "preview.png"), img)
-        if self.cflat.ready():
+        w.meta["flat"] = "calibrated" if self.cflat.calibrated is not None else (
+            "learned" if self.cflat.ready() else None)
+        if self.cflat.calibrated is not None:
+            np.save(os.path.join(w.dir, "flat.npy"), self.cflat.calibrated)
+        elif self.cflat.ready():
             self.cflat.save(os.path.join(w.dir, "flat.npy"))
             self.cflat.save(self._flat_latest)
         self.say(f"Stopping: writing {w.pending} pending tiles...")
@@ -140,6 +153,8 @@ class Stitcher:
         # one downscale per frame, shared by tracking and flat-field learning (full-frame resizes
         # were a big part of the per-frame cost)
         small = self.tracker.pre.small_colour(frame)
+        if self.cal is not None:
+            self._calibrate_step(small)
         if not self.active:
             self.tracker.observe(small)  # learn flat-field (dust/vignetting) while positioning
             self._learn_flat(small)
@@ -174,7 +189,39 @@ class Stitcher:
             self.hold = None
             self.capture(avg, cell, n_avg=h["n"])
 
+    def start_calibration(self, n=40):
+        if self.active:
+            self.say("Stop the scan before calibrating the flat-field", RED)
+            return
+        self.cal = dict(acc=None, n=0, N=n)
+        self.say(f"Flat-field calibration: averaging {n} frames of empty wafer (moving slowly is fine)")
+
+    def _calibrate_step(self, small):
+        c = self.cal
+        if c["acc"] is None:
+            c["acc"] = np.zeros(small.shape, np.float32)
+        cv2.accumulate(small, c["acc"])
+        c["n"] += 1
+        if c["n"] >= c["N"]:
+            from .flatfield import flat_from_blank
+
+            f = flat_from_blank(c["acc"] / c["n"])
+            self.cal = None
+            self.cflat.set_calibrated(f)
+            try:
+                os.makedirs(self.args.out, exist_ok=True)
+                np.save(self._flat_cal, f)
+                v = f / f.max()
+                cv2.imwrite(os.path.join(self.args.out, "flat_calibrated.png"),
+                            np.clip(v / v.reshape(-1, 3).max(0) * 255, 0, 255).astype(np.uint8))
+            except OSError:
+                log.exception("could not save the flat-field calibration")
+            lo, hi = f.reshape(-1, 3).min(0), f.reshape(-1, 3).max(0)
+            self.say(f"Flat-field calibrated (range {lo.min():.2f}-{hi.max():.2f}); saved flat_calibrated.npy", GREEN)
+
     def _learn_flat(self, frame):
+        if self.cflat.calibrated is not None:
+            return
         if getattr(self.tracker.pre, "moving", False) and self._fn % 2 == 0:
             was = self.cflat.ready()
             self.cflat.update(frame)
@@ -255,6 +302,8 @@ class Worker(threading.Thread):
                 st.say("Extra tile captured")
         elif name == "overlap":
             st.grid.set_overlap(cmd[1])
+        elif name == "calibrate":
+            st.start_calibration()
 
     def run(self):
         last, t0, n = -1, time.time(), 0
@@ -321,7 +370,7 @@ class UI:
         if name == "start":
             meta = dict(source=self.args.source, camera=getattr(self.src, "info", lambda: "")())
             self.worker.post("start", meta)
-        elif name in ("row", "flip", "snap"):
+        elif name in ("row", "flip", "snap", "calibrate"):
             self.worker.post(name)
         elif name == "exp-":
             self.src.exposure_scale(1 / 1.25)
@@ -352,7 +401,8 @@ class UI:
 
     KEYS = {ord("s"): "start", ord("r"): "row", ord("f"): "flip", ord(" "): "snap", ord("["): "exp-",
             ord("]"): "exp+", ord("-"): "gain-", ord("="): "gain+", ord("a"): "ae", ord("w"): "wb",
-            ord(","): "ov-", ord("."): "ov+", ord("c"): "stretch", ord("q"): "quit", 27: "quit"}
+            ord(","): "ov-", ord("."): "ov+", ord("c"): "stretch", ord("l"): "calibrate",
+            ord("q"): "quit", 27: "quit"}
 
     def boost(self, img):
         """Display-only contrast stretch (per channel, 0.5-99.5 percentile of the live frame)."""
@@ -398,7 +448,8 @@ class UI:
                  ("Extra tile [Space]", "snap"), ("Exp- [", "exp-"), ("Exp+ ]", "exp+"),
                  ("Gain- -", "gain-"), ("Gain+ =", "gain+"), ("AutoExp [A]", "ae"), ("WB [W]", "wb"),
                  (f"Overlap {self.args.overlap:.2f} [,/.]", "ov+"),
-                 ("Contrast " + ("on" if self.stretch else "off") + " [C]", "stretch"), ("Quit [Q]", "quit")]
+                 ("Contrast " + ("on" if self.stretch else "off") + " [C]", "stretch"),
+                 ("Calibrate flat [L]", "calibrate"), ("Quit [Q]", "quit")]
         x = 6
         self.buttons = []
         for label, name in items:
@@ -473,6 +524,16 @@ class UI:
                 cv2.rectangle(img, (bx, by), (bx + bw, by + 24), WHITE, 1)
                 self.tx.put(f"hold still  {h['n']}/{self.args.avg}", (bx + bw // 2, by + 12), 16, WHITE,
                             bold=True, anchor="mm", box=False)
+        c = st.cal
+        if c is not None:
+            frac = min(1.0, c["n"] / c["N"])
+            bw = int(dw * 0.6)
+            bx, by = ox + (dw - bw) // 2, oy + dh // 2 - 12
+            cv2.rectangle(img, (bx - 2, by - 2), (bx + bw + 2, by + 26), (20, 20, 20), -1)
+            cv2.rectangle(img, (bx, by), (bx + int(bw * frac), by + 24), CYAN, -1)
+            cv2.rectangle(img, (bx, by), (bx + bw, by + 24), WHITE, 1)
+            self.tx.put(f"calibrating flat-field  {c['n']}/{c['N']}", (bx + bw // 2, by + 12), 16, WHITE,
+                        bold=True, anchor="mm")
 
     def draw_mosaic(self, img, x0, y0, w, h):
         st = self.st
@@ -603,6 +664,7 @@ class UI:
             if not getattr(self, "_icon_set", False):
                 self._icon_set = True
                 set_window_icon(self.win)
+                maximize_window(self.win)
             try:
                 # Render at the window's real size: letting OpenCV stretch a fixed-size image to
                 # the window squashed the text (non-uniform scaling) and blurred it.
@@ -753,6 +815,18 @@ def set_window_icon(title):
         pass
 
 
+def maximize_window(title):
+    """Start maximised (the render follows the window size, so this just gives more room)."""
+    try:
+        import ctypes
+
+        hwnd = ctypes.windll.user32.FindWindowW(None, title)
+        if hwnd:
+            ctypes.windll.user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
+    except Exception:
+        pass
+
+
 def splash(args, text):
     w, h = (int(v) for v in args.window.lower().split("x"))
     img = np.full((h, w, 3), 30, np.uint8)
@@ -765,6 +839,8 @@ def splash(args, text):
     cv2.imshow("tucsen-stitcher", img)
     cv2.waitKey(1)
     set_window_icon("tucsen-stitcher")
+    maximize_window("tucsen-stitcher")
+    cv2.waitKey(1)
 
 
 def main(argv=None):

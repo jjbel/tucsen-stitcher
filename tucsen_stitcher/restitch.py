@@ -244,8 +244,9 @@ def main(argv=None):
     p.add_argument("--min-psr", type=float, default=8.0)
     p.add_argument("--no-refine", action="store_true", help="use tracked positions as-is")
     p.add_argument("--no-flat", action="store_true", help="don't flat-field correct the tiles")
-    p.add_argument("--flat", choices=["auto", "tiles"], default="auto",
-                   help="auto: session flat.npy if present, else estimate from tiles; tiles: always estimate")
+    p.add_argument("--flat", choices=["auto", "calibrated", "tiles"], default="auto",
+                   help="auto: the session's calibrated flat, else ../flat_calibrated.npy, else the session's "
+                        "learned flat.npy, else estimate from tiles; tiles: always estimate from tiles")
     p.add_argument("--no-gain", action="store_true", help="don't equalise brightness/colour between tiles")
     p.add_argument("--stretch", action="store_true", help="contrast-stretch the output (faint samples)")
     p.add_argument("--out", default=None, help="output file (default <session>/stitched.png)")
@@ -279,8 +280,17 @@ def main(argv=None):
         fp = os.path.join(a.session, "flat.npy")
         from .flatfield import SIZE
 
+        cal = os.path.join(os.path.dirname(os.path.abspath(a.session)), "flat_calibrated.npy")
         old = os.path.exists(fp) and np.load(fp).shape[:2] != (SIZE[1], SIZE[0])  # pre-v0.2 low-res flat
-        if (a.flat == "tiles" or old) and len(tiles) >= 4:
+        if a.flat == "tiles" and len(tiles) >= 4:
+            flat = estimate_flat_from_tiles(a.session, tiles)
+        elif meta.get("flat") == "calibrated" and os.path.exists(fp):
+            flat = np.load(fp)
+            print("flat-field: empty-wafer calibration saved with the session")
+        elif a.flat in ("auto", "calibrated") and os.path.exists(cal):
+            flat = np.load(cal)
+            print(f"flat-field: empty-wafer calibration {cal}")
+        elif old and len(tiles) >= 4:
             flat = estimate_flat_from_tiles(a.session, tiles)
         elif os.path.exists(fp):
             flat = np.load(fp)

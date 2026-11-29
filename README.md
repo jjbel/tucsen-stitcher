@@ -25,7 +25,10 @@ To pin it to the taskbar, right-click the shortcut and choose **Pin to taskbar**
 
 ## Scanning
 
-1. Move the stage around a little. This learns the vignetting and dust.
+1. **Flat-field (once per lamp/objective setting):** put an empty patch of wafer in view and
+   press **L**. The app averages 40 frames, median-filters away dust, and saves
+   `<out>\flat_calibrated.npy`. That calibration is then used for the display, saved with every
+   session and used by restitch. Without it, the app learns a flat-field while you move the stage.
 2. Put the top-left tile in view and press **S** (Start).
 3. Move **right**. At each dot, **hold still** until the bar fills. The frames are averaged into
    one tile (`--avg 16`), saved as a 16-bit PNG.
@@ -45,6 +48,7 @@ To pin it to the taskbar, right-click the shortcut and choose **Pin to taskbar**
 | `[` `]` / `-` `=` | exposure / gain |
 | A / W | auto exposure toggle / one-push white balance |
 | C | display contrast boost (saved tiles are untouched) |
+| L | calibrate the flat-field on empty wafer |
 | `,` `.` | overlap (before Start) |
 | Q | quit |
 

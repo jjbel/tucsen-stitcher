@@ -67,6 +67,12 @@ for whoever works on the code next. **Keep it up to date** (pitfalls, decisions,
 - Illumination has concentric rings / a teardrop with fairly sharp edges -> flat-field needs real
   resolution: live FlatField is 384x256, blur 1.5 px, long memory (rate 0.005), saved per session
   as flat.npy and as flat_latest.npy (warm start). Raw tiles are never modified.
+- Learned flats left visible banding on real scans (rings, diagonal wedges in the die-edge strip)
+  and a left-to-right colour drift that per-tile gain matching can't remove (gains chain along a
+  row). The fix the user suggested: **empty-wafer calibration (key L)** — 40 frames averaged,
+  2x median 5 (removes dust) + Gaussian 2 at 768 px, saved as `<out>\flat_calibrated.npy`; wins
+  over the learned flat, saved per session (meta `"flat": "calibrated"`), used by restitch
+  (auto also picks up `../flat_calibrated.npy` for older sessions).
 - Tile-median flat (restitch `--flat tiles`) works but leaks content that sits at the same height
   in every tile of a row (e.g. the die's top metal strip); it's blurred more for that reason.
 - restitch equalises per-tile gains from overlaps (log least squares) -> removes residual banding.
@@ -95,7 +101,8 @@ for whoever works on the code next. **Keep it up to date** (pitfalls, decisions,
 ## UI
 
 - OpenCV window; text via Pillow + bundled Fira Code (fonts/, OFL). Render at the real window size:
-  a fixed-size image stretched by OpenCV squashed the text.
+  a fixed-size image stretched by OpenCV squashed the text. Window starts maximised
+  (`ShowWindow(SW_MAXIMIZE)` on the HWND found by title).
 - Start Menu: the shortcut must have its own AppUserModelID (set via pywin32) and target `pyw.exe`
   (not pythonw.exe, which IDLE's shortcut also targets). Even then Windows' Start Menu cache did not
   show it during the session (StartMenuExperienceHost can't be restarted without admin); it should

@@ -42,7 +42,14 @@ class FlatField:
     def ready(self):
         return self.acc is not None and self.n >= self.min_frames
 
+    calibrated = None  # flat from an empty-wafer calibration (wins over the learned one)
+
+    def set_calibrated(self, f):
+        self.calibrated = None if f is None else f.astype(np.float32)
+
     def flat(self):
+        if self.calibrated is not None:
+            return self.calibrated
         if not self.ready():
             return None
         if self._dirty:
@@ -70,6 +77,20 @@ class FlatField:
             except Exception:
                 pass
         return False
+
+
+def flat_from_blank(mean_bgr):
+    """Flat-field from the average of frames of an empty (featureless) area.
+    Median filtering removes dust specks (up to ~5 px at 768 wide = ~20 camera px); a light blur
+    keeps the illumination rings' edges."""
+    m = mean_bgr.astype(np.float32)
+    if m.shape[1] > 768:
+        m = cv2.resize(m, (768, int(round(m.shape[0] * 768 / m.shape[1]))), interpolation=cv2.INTER_AREA)
+    m = cv2.medianBlur(cv2.medianBlur(m, 5), 5)
+    m = cv2.GaussianBlur(m, (0, 0), 2.0)
+    f = cv2.resize(m, SIZE, interpolation=cv2.INTER_AREA)
+    f /= f.reshape(-1, f.shape[-1]).mean(0)
+    return np.clip(f, 0.2, 5.0).astype(np.float32)
 
 
 def apply(img, flat):
