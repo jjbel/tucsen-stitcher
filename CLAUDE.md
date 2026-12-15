@@ -107,6 +107,18 @@ for whoever works on the code next. **Keep it up to date** (pitfalls, decisions,
 - Bash-tool pitfall: long inline `python - <<'EOF'` heredocs broke on quoting and turned `\n` escapes
   into real newlines inside f-strings; write the edit script to the scratchpad and run it instead.
 
+## Camera stuck "open" (2026-12-15)
+
+- Relaunching the app 4 s after closing the previous instance left the new one hung in
+  `TUCAM_Dev_Open` (black screen, log stops at "Opening camera..."). Force-ending it didn't help:
+  the driver still considered the camera open, and even a fresh Python process hung in Dev_Open.
+  Only replugging the USB cable clears it (disable/enable of the device needs admin).
+- Guards: a named mutex keeps one instance (a second launch focuses the window and exits), and the
+  UI logs + shows a "replug the camera" dialog if the camera isn't ready after 30 s.
+- When relaunching for tests: close the window, then **wait until the old pythonw process has
+  exited** before starting the new one. Never force-kill an instance that has the camera open
+  unless it's already hung.
+
 ## Failed 2x5 scan of die 4_10 (2026-12-15, session 20261215-134136)
 
 - Saved tiles were fine in brightness (means 155-181, nothing saturated). The "washed out" look was

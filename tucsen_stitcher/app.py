@@ -903,7 +903,16 @@ class UI:
         self.worker.start()
         self.angle.start()
         err_shown = False
+        t_start = time.time()
         while not self.quit:
+            if (not err_shown and getattr(self.src, "ready", True) is False and self.src.error is None
+                    and time.time() - t_start > 30):
+                err_shown = True
+                log.error("camera not responding after 30 s (the driver can stay 'open' after a crash or a "
+                          "forced close): unplug and replug the camera USB cable, then restart tucsen-stitcher")
+                logmod.error_box("The camera is not responding.\n\nUnplug and replug the camera's USB cable, "
+                                 "then start tucsen-stitcher again.\n\n(The camera driver can stay 'open' after "
+                                 "the program crashed or was force-closed.)")
             if not err_shown and getattr(self.src, "error", None) is not None:
                 err_shown = True
                 logmod.error_box(f"Could not open the camera:\n\n{self.src.error}\n\nClose Capture2.4 (only one "
@@ -1089,6 +1098,31 @@ def maximize_window(title):
         pass
 
 
+_MUTEX = None
+
+
+def _single_instance():
+    """Only one instance may use the camera: two instances fighting over it left the driver stuck
+    'open' (TUCAM_Dev_Open hung) until the camera was replugged. A second launch brings the running
+    window to the front and exits."""
+    global _MUTEX
+    try:
+        import ctypes
+
+        k = ctypes.windll.kernel32
+        _MUTEX = k.CreateMutexW(None, False, "Local\\tucsen-stitcher")
+        if k.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            u = ctypes.windll.user32
+            hwnd = u.FindWindowW(None, "tucsen-stitcher")
+            if hwnd:
+                u.ShowWindow(hwnd, 9)  # SW_RESTORE
+                u.SetForegroundWindow(hwnd)
+            return False
+    except Exception:
+        pass
+    return True
+
+
 def main(argv=None):
     try:  # same ID as the Start Menu shortcut, so the window groups with the pinned taskbar icon
         import ctypes
@@ -1097,6 +1131,8 @@ def main(argv=None):
     except Exception:
         pass
     args = parse_args(argv)
+    if args.source == "camera" and not _single_instance():
+        return
     logmod.setup(os.path.abspath(args.out))
     if args.source == "sim":
         from .sources import SimSource
