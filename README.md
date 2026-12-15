@@ -10,7 +10,15 @@ onto the wrong row and produces ghosting.
 * **Left:** live view, with an arrow to the next tile and a progress bar while it averages.
 * **Right:** the stitch, the serpentine path (dots at tile centres) and the current field of view
   (green = locked, yellow = warning, red = lost).
-* **Bottom:** status and a log panel. The log is also written to `<out>\tucsen-stitcher.log`.
+* **Below the live view:** a **1:1 crop** of the full-resolution frame, with no scaling, for focusing.
+  Its region shows as a cyan box in the live view; click or drag there to move it. Over the crop is
+  the **edge width** focus value (lower = sharper, about 2 px is the limit) with its best recent
+  value and a trend line. It's the width of feature edges, so contrast, colour and lighting don't
+  change it the way a contrast measure would.
+* **Right:** the log, at full height. It's also written to `<out>\tucsen-stitcher.log`. Status lines
+  sit under the live view and stitch.
+
+The window opens immediately; the camera opens in the background, with progress in the log.
 
 ## Install
 

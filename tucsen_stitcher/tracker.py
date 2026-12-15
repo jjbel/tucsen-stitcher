@@ -313,7 +313,10 @@ class Tracker:
         self.state = self.LOST
         self.last_psr = 0.0
         self.last_abs_psr = 0.0
-        self.speed = 0.0  # full px / update
+        self.speed = 0.0  # full px / update (fine-tracked motion only, never corrections)
+        self.moved = np.zeros(2)  # accumulated fine-tracked camera motion, full px (for "holding still")
+        self.motion_px = 0.0  # motion in the last frame, tracking px (also measured while idle)
+        self._idle_prev = None
         self.good_count = 0
         self.disagree_count = 0  # frames where the aperiodic (coarse) estimate disagrees with the fine track
 
@@ -334,8 +337,17 @@ class Tracker:
         return self.coarse(small, getattr(self.pre, "moving", False))[0]
 
     def observe(self, frame):
-        """Call on frames while not tracking, so the flat-field is learned before Start."""
-        self.pre.observe(self.pre.gray_small(frame))
+        """Call on frames while not tracking: learns the flat-field before Start and measures the
+        frame-to-frame motion (motion_px, tracking px) so the live view only averages when truly still."""
+        g = self.pre.gray_small(frame)
+        self.pre.observe(g)
+        hp = self.pre.highpass(self.pre.correct(g))
+        hp = hp / (hp.std() + 1e-6)
+        if self._idle_prev is not None and self._idle_prev.shape == hp.shape:
+            r = correlate(hp, self._idle_prev, self.window)
+            m = restricted_peak(r, (0.0, 0.0), 0.25 * min(self.tw, self.th))
+            self.motion_px = float(np.hypot(m.dx, m.dy)) if m.psr >= self.min_psr else 99.0
+        self._idle_prev = hp
 
     def start(self, frame, colour=True):
         if colour:
@@ -388,9 +400,12 @@ class Tracker:
             self.off = new_off
             self.pos = self.key_pos - self.off / self.s
             self.speed = float(np.hypot(*step) / self.s)
+            self.moved = self.moved - step / self.s
+            self.motion_px = float(np.hypot(*step))
         else:
             self.vel[:] = 0
             self.speed = 0.0
+            self.motion_px = 99.0  # unknown: treat as moving (no live-view averaging)
 
         # absolute correction against stitched tiles (prevents drift, allows re-acquisition)
         self.last_abs_psr = 0.0
@@ -410,7 +425,11 @@ class Tracker:
                     if am.psr >= self.min_psr and not am.at_edge:
                         # content of cur is shifted by +d vs mosaic at pos -> camera is at pos - d/s
                         corr = -np.array([0.0 if am.weak_x else am.dx, 0.0 if am.weak_y else am.dy]) / self.s
-                        self.pos = self.pos + corr
+                        # Apply to the keyframe's position, not just pos: before, the next fine update
+                        # (pos = key_pos - off/s) overwrote the correction, and recomputing off from it
+                        # made every correction look like a jump in speed (reset the hold-still bar).
+                        self.key_pos = self.key_pos + corr
+                        self.pos = self.key_pos - self.off / self.s
                         abs_ok = True
                         if not ok:
                             ok = True  # re-acquired
@@ -420,8 +439,6 @@ class Tracker:
                             self.key_coarse = cimg
                             self.key_pos = self.pos.copy()
                             self.off[:] = 0
-                        else:
-                            self.off = (self.key_pos - self.pos) * self.s
 
         self.state = self.LOCKED if ok else self.LOST
         self.good_count = self.good_count + 1 if ok else 0

@@ -253,3 +253,61 @@ class SimSource:
 
     def close(self):
         pass
+
+
+class LazyCamera:
+    """Opens the camera on a background thread so the UI window appears immediately (no splash).
+    Until the camera is ready, latest() returns a blank frame and controls are no-ops."""
+
+    CONTROLS = ("exposure_scale", "gain_step", "auto_exposure", "white_balance")
+
+    def __init__(self, factory, shape=(2048, 3072, 3)):
+        from .log import log
+
+        self._log = log
+        self._src = None
+        self.error = None
+        self.shape = shape
+        self._blank = np.zeros(shape, np.uint8)
+        self._t = threading.Thread(target=self._open, args=(factory,), daemon=True, name="camera-open")
+        self._t.start()
+
+    def _open(self, factory):
+        self._log.info("Opening camera and settling exposure...")
+        try:
+            self._src = factory()
+            self._log.info("Camera ready")
+        except Exception as e:
+            self.error = e
+            self._log.exception("camera open failed")
+
+    @property
+    def ready(self):
+        return self._src is not None
+
+    @property
+    def fps(self):
+        return self._src.fps if self._src is not None else 0.0
+
+    def latest(self):
+        if self._src is None:
+            return self._blank, 0
+        return self._src.latest()
+
+    def info(self):
+        if self._src is not None:
+            return self._src.info()
+        return "camera: error (see log)" if self.error else "camera: opening..."
+
+    def __getattr__(self, name):
+        src = self.__dict__.get("_src")
+        if src is not None:
+            return getattr(src, name)
+        if name in LazyCamera.CONTROLS:
+            return lambda *a, **k: None
+        raise AttributeError(name)
+
+    def close(self):
+        self._t.join(timeout=30)
+        if self._src is not None:
+            self._src.close()

@@ -84,6 +84,29 @@ for whoever works on the code next. **Keep it up to date** (pitfalls, decisions,
 - Live: AngleThread every 2 s on the averaged live view when still; session median at Stop in a
   background thread (writes `wafer_angle_deg` into session.json).
 
+## v0.6 fixes from real use (2026-12-15)
+
+- **Ghost trails in the live view while moving**: the live-view averaging decided "still" from a mean
+  brightness difference (`pre.moving`, 1.5 DN), which slow movement passed. Now "still" = measured
+  frame-to-frame shift `tracker.motion_px < 0.25` tracking px (~1 camera px); while idle,
+  `Tracker.observe` measures it with one phase correlation per frame.
+- **Hold-still bar stuck at 1/16, 2/16**: real bug in the tracker. Mosaic corrections were applied to
+  `pos` only; the next fine update (`pos = key_pos - off/s`) overwrote them, and recomputing `off` from
+  the corrected pos made every correction look like a speed spike, which reset the hold. Corrections
+  now go into `key_pos` (they persist; sim median error 2.2 -> 1.4 px), speed counts only fine-tracked
+  motion, and the hold's drift check uses `tracker.moved` (fine motion only).
+- UI opens immediately: `LazyCamera` opens the camera on a thread (blank frames until ready, controls
+  no-ops, errors -> log + dialog). The splash screen is gone.
+- Layout: log right (20% width, 300-460 px, wrapped, full height), status (3 lines) under live+stitch,
+  1:1 crop under the live view (drag the cyan box in the live view).
+- focus.py: edge width = local step (15x15 max-min) / peak central-difference gradient at gradient
+  maxima with step > 8x noise. GDS test: ~2.2-2.6 px sharp, ~3 at blur 0.7, ~4 at 1.5; nearly
+  contrast-independent at decent SNR. Tried pre-smoothing + a 25-31 px window: much worse (the window
+  takes in neighbouring features). Computed every 3rd UI frame (crop panel cost ~19 ms/frame).
+- UI rate with the crop panel: ~8 fps (tracking ~11) at 1920x1017, 16-bit.
+- Bash-tool pitfall: long inline `python - <<'EOF'` heredocs broke on quoting and turned `\n` escapes
+  into real newlines inside f-strings; write the edit script to the scratchpad and run it instead.
+
 ## Tracking (tracker.py) — what matters and what failed
 
 - Periodic pads -> phase correlation has one peak per lattice translation. Global max picks the

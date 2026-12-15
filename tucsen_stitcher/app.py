@@ -231,8 +231,10 @@ class Stitcher:
             if h is not None and h["n"] > 0:
                 self.hold = None  # moved: start again
             return
-        if h is None or h["cell"] != cell or np.hypot(*(self.tracker.pos - h["pos0"])) > self.args.hold_px:
-            h = self.hold = dict(cell=cell, acc=np.zeros(frame.shape, np.float32), n=0, pos0=self.tracker.pos.copy())
+        # drift = real (fine-tracked) motion since the hold started; position corrections don't count
+        if h is None or h["cell"] != cell or np.hypot(*(self.tracker.moved - h["moved0"])) > self.args.hold_px:
+            h = self.hold = dict(cell=cell, acc=np.zeros(frame.shape, np.float32), n=0,
+                                 moved0=self.tracker.moved.copy())
         cv2.accumulate(frame, h["acc"])
         h["n"] += 1
         if h["n"] >= self.args.avg:
@@ -415,7 +417,7 @@ class AngleThread(threading.Thread):
         while not self._stop_evt.wait(2.0):
             try:
                 ui = self.ui
-                if getattr(ui.st.tracker.pre, "moving", True) or getattr(ui, "_sf", None) is None:
+                if ui.st.tracker.motion_px >= 0.25 or getattr(ui, "_sf", None) is None:
                     continue
                 if getattr(ui, "_sf_n", 1) < 4:  # wait until a few frames are averaged
                     continue
@@ -436,8 +438,7 @@ class AngleThread(threading.Thread):
 # UI
 # ---------------------------------------------------------------------------
 class UI:
-    TOOLBAR, INFO, LOG_H = 44, 46, 150
-    STATUS = INFO + LOG_H
+    TOOLBAR, INFO = 44, 64
 
     def __init__(self, source, args):
         self.src = source
@@ -450,6 +451,11 @@ class UI:
         self.quit = False
         self.auto_exp = False
         self.tx = TextLayer()
+        self.crop_c = None  # 1:1 crop centre in full-res px (None = frame centre)
+        self._crop_box = None
+        self._live_geom = None
+        self._dragging = False
+        self.focus_hist = []
         self.stretch = not args.no_stretch
         self.lut = None
         self._lut_n = 0
@@ -539,7 +545,9 @@ class UI:
             s = f if f.shape[1] == w else cv2.resize(f, (w, int(round(f.shape[0] * w / f.shape[1]))),
                                                      interpolation=cv2.INTER_AREA)
             s = s.astype(np.float32) * (1.0 / 256.0 if s.dtype == np.uint16 else 1.0)
-            still = not getattr(self.st.tracker.pre, "moving", True)
+            # still = measured frame-to-frame shift below ~1 camera px (the old brightness-difference test
+            # let slow movement through, and the averaging smeared it into trailing ghosts)
+            still = self.st.tracker.motion_px < 0.25
             if self.args.live_avg > 1 and still and getattr(self, "_sf", None) is not None \
                     and self._sf.shape == s.shape:
                 self._sf_n = min(self._sf_n + 1, self.args.live_avg)
@@ -553,13 +561,23 @@ class UI:
         return np.clip(self.small_frame() + 0.5, 0, 255).astype(np.uint8)
 
     def on_mouse(self, ev, x, y, flags, param):
-        if ev != cv2.EVENT_LBUTTONDOWN:
-            return
         sx = self._last_scale if hasattr(self, "_last_scale") else (1, 1)
         x, y = x * sx[0], y * sx[1]
-        for (x0, y0, x1, y1, name) in self.buttons:
-            if x0 <= x < x1 and y0 <= y < y1:
-                self.act(name)
+        g = self._live_geom
+        inside = g is not None and g[0] <= x < g[0] + g[2] and g[1] <= y < g[1] + g[3]
+        if ev == cv2.EVENT_LBUTTONDOWN:
+            for (x0, y0, x1, y1, name) in self.buttons:
+                if x0 <= x < x1 and y0 <= y < y1:
+                    self.act(name)
+                    return
+            if inside:  # click/drag in the live view moves the 1:1 crop there
+                self._dragging = True
+        elif ev == cv2.EVENT_LBUTTONUP:
+            self._dragging = False
+        if self._dragging and inside and ev in (cv2.EVENT_LBUTTONDOWN, cv2.EVENT_MOUSEMOVE):
+            ox, oy, dw, dh, s = g
+            self.crop_c = ((x - ox) / s, (y - oy) / s)
+            self.focus_hist = []
 
     # drawing -------------------------------------------------------------
     def draw_toolbar(self, img):
@@ -609,6 +627,11 @@ class UI:
         cv2.rectangle(img, (ox, oy), (ox + dw - 1, oy + dh - 1), col, 3)
         cx, cy = ox + dw // 2, oy + dh // 2
         cv2.drawMarker(img, (cx, cy), col, cv2.MARKER_CROSS, 24, 1)
+        self._live_geom = (ox, oy, dw, dh, s)
+        if self._crop_box is not None:  # where the 1:1 crop below comes from (drag to move)
+            bx, by, bw, bh = self._crop_box
+            cv2.rectangle(img, (int(ox + bx * s), int(oy + by * s)), (int(ox + (bx + bw) * s), int(oy + (by + bh) * s)),
+                          CYAN, 2)
         an = getattr(self, "angle", None)
         if an is not None:
             fresh = an.angle is not None and time.time() - an.t < 10
@@ -727,54 +750,135 @@ class UI:
         cv2.rectangle(img, (ox + fx, oy + fy), (ox + fx + fw, oy + fy + fh), col, 2)
         cv2.drawMarker(img, P(pos), col, cv2.MARKER_CROSS, 14, 2)
 
-    def draw_status(self, img, y0):
+    def draw_status(self, img, x0, y0, x1):
         st, tr = self.st, self.st.tracker
         w = st.writer
-        line1 = (f"{'ACTIVE' if st.active else 'idle'}  {tr.state if st.active else ''}  psr {tr.last_psr:4.1f} / mosaic {tr.last_abs_psr:4.1f}"
-                 f"  speed {st.speed_pps:5.0f} px/s  pos ({tr.pos[0]:.0f}, {tr.pos[1]:.0f})"
-                 f"  cam {getattr(self.src, 'fps', 0):.0f} fps  track {self.worker.fps:.0f} fps ({self.worker.ms:.0f} ms)"
-                 f"  ui {self.ui_fps:.0f} fps  {self.src.info()}")
-        self.tx.put(line1, (8, y0 + 4), 14, WHITE, anchor="lt")
+        lines = [
+            (f"{'ACTIVE' if st.active else 'idle'} {tr.state if st.active else ''}  psr {tr.last_psr:4.1f} / mosaic "
+             f"{tr.last_abs_psr:4.1f}  speed {st.speed_pps:5.0f} px/s  pos ({tr.pos[0]:.0f}, {tr.pos[1]:.0f})", WHITE),
+            (f"cam {getattr(self.src, 'fps', 0):.0f} fps  track {self.worker.fps:.0f} fps ({self.worker.ms:.0f} ms)  "
+             f"ui {self.ui_fps:.0f} fps  {self.src.info()}", WHITE),
+        ]
         if w is not None:
             free = w.free_bytes()
-            gb = w.bytes / 1024 ** 3
-            line2 = (f"tiles {len(w.meta['tiles'])} (pending {w.pending})  saved {gb:.2f} GB"
-                     f"  free {free / 1024 ** 3 if free else 0:.0f} GB  grid {st.grid.ncols or '?'} x {st.grid.nrows or '?'}  -> {w.dir}")
-            col = RED if w.over_limit() else WHITE
-            self.tx.put(line2, (8, y0 + 24), 14, col, anchor="lt")
-            if w.over_limit():
-                self.tx.put(f"WARNING: saves exceed {self.args.warn_gb:g} GB", (self.W - 8, y0 + 24), 16, RED,
-                            bold=True, anchor="rt")
+            over = w.over_limit()
+            lines.append((f"tiles {len(w.meta['tiles'])} (pending {w.pending})  saved {w.bytes / 1024 ** 3:.2f} GB  "
+                          f"free {free / 1024 ** 3 if free else 0:.0f} GB  grid {st.grid.ncols or '?'} x "
+                          f"{st.grid.nrows or '?'}" + (f"   WARNING: over {self.args.warn_gb:g} GB" if over else ""),
+                          RED if over else WHITE))
             while len(w.errors) > self._errs_logged:
                 log.error("save failed: " + w.errors[self._errs_logged])
                 self._errs_logged += 1
-        self.draw_log(img, y0 + self.INFO)
+        for k, (text, col) in enumerate(lines):
+            self.tx.put(text, (x0 + 8, y0 + 4 + 19 * k), 14, col, anchor="lt")
 
     _errs_logged = 0
 
-    def draw_log(self, img, y0):
-        """Log panel: newest lines at the bottom; warnings yellow, errors red."""
-        x0, x1, y1 = 4, self.W - 4, self.H - 4
+    def draw_log(self, img, x0, y0, x1, y1):
+        """Log panel (right, full height): newest at the bottom, long lines wrapped; warnings yellow,
+        errors red."""
         cv2.rectangle(img, (x0, y0), (x1, y1), (18, 18, 18), -1)
         cv2.rectangle(img, (x0, y0), (x1, y1), (60, 60, 60), 1)
-        lh = 18
-        n = max(1, (y1 - y0 - 6) // lh)
-        for i, (t, lvl, text) in enumerate(logmod.lines(n)):
+        px, lh = 13, 17
+        chars = max(20, int((x1 - x0 - 14) * 20 / text_width("0" * 20, px)))  # measured monospace advance
+        n = max(1, (y1 - y0 - 8) // lh)
+        rows = []
+        for t, lvl, text in logmod.lines(n):
             col = RED if lvl >= logging.ERROR else YELLOW if lvl >= logging.WARNING else (200, 200, 200)
             stamp = time.strftime("%H:%M:%S", time.localtime(t))
-            self.tx.put(f"{stamp}  {text}"[:220], (x0 + 6, y0 + 4 + i * lh), 13, col, anchor="lt")
+            full = f"{stamp} {text}"
+            first = True
+            while full:
+                width = chars if first else chars - 2
+                rows.append(((full[:width]) if first else "  " + full[:width], col))
+                full = full[width:]
+                first = False
+        for i, (text, col) in enumerate(rows[-n:]):
+            self.tx.put(text, (x0 + 6, y0 + 5 + i * lh), px, col, anchor="lt")
+
+    def draw_crop(self, img, x0, y0, w, h):
+        """1:1 pixel crop of the full-resolution frame (no scaling), with the edge-width focus value."""
+        cv2.rectangle(img, (x0, y0), (x0 + w - 1, y0 + h - 1), (60, 60, 60), 1)
+        f = self.frame
+        H, W = f.shape[:2]
+        cw, ch = min(w - 2, W), min(h - 2, H)
+        if cw < 20 or ch < 20:
+            return
+        cx, cy = self.crop_c if self.crop_c is not None else (W / 2, H / 2)
+        cx = float(np.clip(cx, cw / 2, W - cw / 2))
+        cy = float(np.clip(cy, ch / 2, H - ch / 2))
+        self.crop_c = (cx, cy)
+        fx0, fy0 = int(cx - cw / 2), int(cy - ch / 2)
+        self._crop_box = (fx0, fy0, cw, ch)
+        raw = f[fy0:fy0 + ch, fx0:fx0 + cw].astype(np.float32)
+        if f.dtype == np.uint16:
+            raw *= 1.0 / 256.0
+        c = raw
+        flat = self.st.cflat.flat()
+        if flat is not None:  # matching part of the low-res flat, scaled to the crop (cached per box)
+            key = (fx0, fy0, cw, ch, id(flat))
+            if getattr(self, "_crop_flat_key", None) != key:
+                fh_, fw_ = flat.shape[:2]
+                sx, sy = fw_ / W, fh_ / H
+                ya, xa = int(fy0 * sy), int(fx0 * sx)
+                fl = flat[ya:max(ya + 1, int((fy0 + ch) * sy)), xa:max(xa + 1, int((fx0 + cw) * sx))]
+                self._crop_flat = 1.0 / cv2.resize(fl, (cw, ch), interpolation=cv2.INTER_LINEAR)
+                self._crop_flat_key = key
+            c = c * self._crop_flat
+        if self.stretch:  # stretch on the crop itself: best local contrast for focusing
+            v = c.reshape(-1, 3)[::7]
+            lo, hi = np.percentile(v, 0.5, axis=0), np.percentile(v, 99.5, axis=0)
+            c = (c - lo) * (255.0 / np.maximum(hi - lo, 1.0))
+        ox, oy = x0 + 1 + (w - 2 - cw) // 2, y0 + 1 + (h - 2 - ch) // 2
+        img[oy:oy + ch, ox:ox + cw] = np.clip(c + 0.5, 0, 255).astype(np.uint8)
+        # focus: edge width on the tracking colour mix (max contrast) of the raw crop
+        from .focus import edge_width
+
+        self._focus_n = getattr(self, "_focus_n", 0) + 1
+        if self._focus_n % 3 == 0 or not self.focus_hist:  # ~4x/s is plenty for a focus knob
+            wts = self.st.tracker.pre.weights
+            gray = raw @ wts if wts is not None else raw.mean(axis=2)
+            ew, n = edge_width(gray)
+            if ew is not None:
+                self.focus_hist.append(ew)
+                self.focus_hist = self.focus_hist[-90:]
+            self._focus_last = ew
+        ew = getattr(self, "_focus_last", None)
+        if ew is not None:
+            best = min(self.focus_hist)
+            self.tx.put(f"edge width {ew:4.2f} px   best {best:4.2f}", (ox + 10, oy + 10), 20,
+                        GREEN if ew <= best * 1.05 else YELLOW, bold=True, anchor="lt", box=True)
+            hist = np.array(self.focus_hist)  # sparkline of recent values (lower = sharper)
+            sw, sh = min(240, cw - 20), 40
+            sx0, sy0 = ox + cw - sw - 10, oy + 10
+            cv2.rectangle(img, (sx0 - 4, sy0 - 4), (sx0 + sw + 4, sy0 + sh + 4), (20, 20, 20), -1)
+            if len(hist) > 1:
+                lo, hi = hist.min(), max(hist.max(), hist.min() + 0.2)
+                xs = sx0 + np.linspace(0, sw, len(hist))
+                ys = sy0 + (hist - lo) / (hi - lo) * sh
+                cv2.polylines(img, [np.stack([xs, ys], 1).astype(np.int32)], False, CYAN, 1, cv2.LINE_AA)
+        else:
+            self.tx.put("edge width: no clear edges here (drag the box onto a feature edge)",
+                        (ox + 10, oy + 10), 16, GREY, anchor="lt", box=True)
+        self.tx.put("1:1 crop - drag the box in the live view", (x0 + 6, y0 + h - 8), 13, GREY)
 
     def render(self):
         img = np.full((self.H, self.W, 3), 30, np.uint8)
         self.draw_toolbar(img)
-        top, bot = self.TOOLBAR, self.H - self.STATUS
-        lw = int(self.W * 0.42)
+        top = self.TOOLBAR
+        logw = int(np.clip(0.2 * self.W, 300, 460))
+        mw = self.W - logw  # main area (left column + stitch)
+        bot = self.H - self.INFO
+        lw = int(mw * 0.45)
+        live_h = min(int((lw - 8) * 2 / 3), int((bot - top) * 0.55))
         # The tracking thread holds this lock only briefly (tile paste / new session), so taking it
         # for the whole drawing pass is cheap and keeps grid dicts and canvases consistent.
         with self.st.lock:
-            self.draw_live(img, 4, top + 4, lw - 8, bot - top - 8)
-            self.draw_mosaic(img, lw, top + 4, self.W - lw - 4, bot - top - 8)
-        self.draw_status(img, bot)
+            self.draw_live(img, 4, top + 4, lw - 8, live_h)
+            self.draw_mosaic(img, lw, top + 4, mw - lw - 4, bot - top - 8)
+        self.draw_crop(img, 4, top + live_h + 10, lw - 8, bot - top - live_h - 14)
+        self.draw_status(img, 0, bot, mw)
+        self.draw_log(img, mw, top + 4, self.W - 4, self.H - 4)
         return self.tx.flush(img)
 
     def run(self):
@@ -782,7 +886,13 @@ class UI:
         t0, n = time.time(), 0
         self.worker.start()
         self.angle.start()
+        err_shown = False
         while not self.quit:
+            if not err_shown and getattr(self.src, "error", None) is not None:
+                err_shown = True
+                logmod.error_box(f"Could not open the camera:\n\n{self.src.error}\n\nClose Capture2.4 (only one "
+                                 f"program can use the camera at a time; if it hung, end Capture2.4.exe in Task "
+                                 f"Manager), check the USB cable, then start tucsen-stitcher again.")
             # Display what the tracker just processed (its downscaled copy, via small_frame): the UI
             # converting and resizing full 16-bit frames itself halved both loops' rates.
             if self.worker.frame is not None:
@@ -963,22 +1073,6 @@ def maximize_window(title):
         pass
 
 
-def splash(args, text):
-    w, h = (int(v) for v in args.window.lower().split("x"))
-    img = np.full((h, w, 3), 30, np.uint8)
-    tx = TextLayer()
-    tx.put("tucsen-stitcher", (40, h // 2 - 30), 44, WHITE, bold=True)
-    tx.put(text, (44, h // 2 + 20), 22, GREY)
-    tx.flush(img)
-    cv2.namedWindow("tucsen-stitcher", cv2.WINDOW_NORMAL)
-    cv2.resizeWindow("tucsen-stitcher", w, h)
-    cv2.imshow("tucsen-stitcher", img)
-    cv2.waitKey(1)
-    set_window_icon("tucsen-stitcher")
-    maximize_window("tucsen-stitcher")
-    cv2.waitKey(1)
-
-
 def main(argv=None):
     try:  # same ID as the Start Menu shortcut, so the window groups with the pinned taskbar icon
         import ctypes
@@ -999,19 +1093,14 @@ def main(argv=None):
             run_autopilot(src, args)
             return
     else:
-        from .sources import CameraSource
+        from .sources import CameraSource, LazyCamera
 
-        splash(args, "Opening camera and settling exposure...")
-        try:
-            src = CameraSource(exposure_ms=args.exposure, gain=args.gain, rgb=not args.bgr, dll_dir=args.dll_dir,
-                               keep_settings=args.keep_settings, mirror=not args.no_mirror, rotate180=not args.no_rotate, bits=args.bits,
-                               level=args.level)
-        except Exception as e:
-            log.exception("camera open failed")
-            cv2.destroyAllWindows()
-            logmod.error_box(f"Could not open the camera:\n\n{e}\n\nClose Capture2.4 (only one program can use the "
-                             f"camera at a time), check the USB cable, then start tucsen-stitcher again.")
-            return
+        def open_camera():
+            return CameraSource(exposure_ms=args.exposure, gain=args.gain, rgb=not args.bgr, dll_dir=args.dll_dir,
+                                keep_settings=args.keep_settings, mirror=not args.no_mirror,
+                                rotate180=not args.no_rotate, bits=args.bits, level=args.level)
+
+        src = LazyCamera(open_camera)  # UI opens at once; the camera opens in the background
     try:
         UI(src, args).run()
     finally:
