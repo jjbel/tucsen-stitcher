@@ -29,6 +29,31 @@ from .tracker import Tracker
 GREEN, YELLOW, RED, GREY, WHITE, CYAN = (80, 220, 80), (0, 220, 255), (60, 60, 255), (150, 150, 150), (255, 255, 255), (255, 220, 0)
 
 
+def _session_angle(session):
+    """Median wafer angle over a finished session's tiles -> log + session.json ("wafer_angle_deg")."""
+    try:
+        import json
+
+        from .angle import session_angles
+
+        res = session_angles(session)
+        good = [a for _, a, c in res if a is not None and c >= 0.3]
+        if not good:
+            return
+        med = float(np.median(good))
+        p = os.path.join(session, "session.json")
+        meta = json.load(open(p))
+        meta["wafer_angle_deg"] = med
+        meta["wafer_angle_tiles"] = [[f, a, c] for f, a, c in res]
+        with open(p + ".tmp", "w") as fh:
+            json.dump(meta, fh, indent=1)
+        os.replace(p + ".tmp", p)
+        log.info(f"session wafer angle {med:+.2f} deg (median of {len(good)} tiles, spread {np.ptp(good):.2f}); "
+                 f"rotate the wafer {-med:+.2f} deg to square it to the camera")
+    except Exception:
+        log.exception("session angle failed")
+
+
 class Stitcher:
     """Everything except drawing: tracking, the grid plan, tile capture and saving."""
 
@@ -43,6 +68,9 @@ class Stitcher:
         self.preview_scale = args.preview_scale
         self.active = False
         self.writer = None
+        from .sources import orientation
+
+        self.orient = orientation(not args.no_mirror, not args.no_rotate) if args.source == "camera" else (0, 0)
         self.cflat = FlatField()
         self._flat_latest = os.path.join(args.out, "flat_latest.npy")
         self._flat_cal = os.path.join(args.out, "flat_calibrated.npy")
@@ -61,6 +89,15 @@ class Stitcher:
 
                     info = json.load(open(jp))
                 cal_bits = info.get("bits", 8)
+                # Orientation: calibrations before the 180-degree rotation were mirror-only (1, 0).
+                if args.source == "camera":
+                    a = tuple(info.get("orient", (1, 0)))
+                    b = self.orient
+                    fx, fy = a[0] ^ b[0], a[1] ^ b[1]
+                    code = {(1, 0): 1, (0, 1): 0, (1, 1): -1}.get((fx, fy))
+                    if code is not None:
+                        self.cflat.set_calibrated(cv2.flip(self.cflat.calibrated, code))
+                        log.info(f"flat-field: flipped stored calibration {a} -> current orientation {b}")
                 if args.source == "camera" and cal_bits != args.bits:
                     log.warning(f"flat-field was calibrated in {cal_bits}-bit mode, camera is in {args.bits}-bit: "
                                 f"press L over empty wafer to recalibrate")
@@ -92,7 +129,7 @@ class Stitcher:
         self.new_session()
         self.tracker.reset()
         self.tracker.start(frame, colour=not self.args.green)
-        meta = dict(meta or {}, frame_w=self.fw, frame_h=self.fh, overlap=self.grid.overlap,
+        meta = dict(meta or {}, orient=list(self.orient), frame_w=self.fw, frame_h=self.fh, overlap=self.grid.overlap,
                     step_x=self.grid.sx, step_y=self.grid.sy, row_sign=self.grid.row_sign,
                     pitch_track_px=self.tracker.pitch, track_scale=self.tracker.s,
                     search_radius_track_px=self.tracker.radius)
@@ -131,6 +168,7 @@ class Stitcher:
         self.say(f"Stopping: writing {w.pending} pending tiles...")
         w.close()
         self.say(f"Saved {len(w.meta['tiles'])} tiles ({w.bytes / 1024 ** 3:.2f} GB) in {w.dir}", GREEN)
+        threading.Thread(target=_session_angle, args=(w.dir,), daemon=True).start()
         self.say(f"Restitch: python -m tucsen_stitcher.restitch \"{w.dir}\"", GREEN)
 
     def set_row_length(self):
@@ -228,6 +266,7 @@ class Stitcher:
 
                 with open(self._flat_cal[:-4] + ".json", "w") as fh:
                     json.dump(dict(bits=self.args.bits if self.args.source == "camera" else 8,
+                                   orient=list(self.orient),
                                    time=time.strftime("%Y-%m-%d %H:%M:%S")), fh)
                 v = f / f.max()
                 cv2.imwrite(os.path.join(self.args.out, "flat_calibrated.png"),
@@ -356,6 +395,43 @@ class Worker(threading.Thread):
             log.exception("stop failed")
 
 
+class AngleThread(threading.Thread):
+    """Measures the wafer angle (angle.py) on the averaged live view every ~2 s while the stage is
+    still. ~0.35 s per estimate, so it runs off both the tracking and the UI loop."""
+
+    def __init__(self, ui):
+        super().__init__(daemon=True, name="angle")
+        self.ui = ui
+        self.angle, self.conf, self.t = None, 0.0, 0.0
+        self._stop_evt = threading.Event()
+        self._logged = None
+
+    def stop(self):
+        self._stop_evt.set()
+
+    def run(self):
+        from .angle import estimate_angle
+
+        while not self._stop_evt.wait(2.0):
+            try:
+                ui = self.ui
+                if getattr(ui.st.tracker.pre, "moving", True) or getattr(ui, "_sf", None) is None:
+                    continue
+                if getattr(ui, "_sf_n", 1) < 4:  # wait until a few frames are averaged
+                    continue
+                img = apply_flat(ui._sf.copy(), ui.st.cflat.flat())
+                a, c = estimate_angle(img)
+                if a is None or c < 0.3:
+                    self.angle, self.conf = None, c
+                    continue
+                self.angle, self.conf, self.t = a, c, time.time()
+                if self._logged is None or abs(a - self._logged) > 0.05:
+                    log.info(f"wafer angle {a:+.2f} deg (counter-clockwise in the preview; confidence {c:.0%})")
+                    self._logged = a
+            except Exception:
+                log.exception("angle estimate failed")
+
+
 # ---------------------------------------------------------------------------
 # UI
 # ---------------------------------------------------------------------------
@@ -383,6 +459,7 @@ class UI:
         cv2.resizeWindow(self.win, w, h)
         cv2.setMouseCallback(self.win, self.on_mouse)
         self.worker = Worker(self.st, source)
+        self.angle = AngleThread(self)
         # The camera source buffers frames on its own thread, so the UI can show the newest frame;
         # the simulator advances on every latest() call, so there the UI shows the worker's frame.
         self.live_src = hasattr(source, "cam")
@@ -532,6 +609,11 @@ class UI:
         cv2.rectangle(img, (ox, oy), (ox + dw - 1, oy + dh - 1), col, 3)
         cx, cy = ox + dw // 2, oy + dh // 2
         cv2.drawMarker(img, (cx, cy), col, cv2.MARKER_CROSS, 24, 1)
+        an = getattr(self, "angle", None)
+        if an is not None:
+            fresh = an.angle is not None and time.time() - an.t < 10
+            txt = f"wafer {an.angle:+.2f}°" if fresh else "wafer angle: hold still"
+            self.tx.put(txt, (ox + dw - 14, oy + 12), 18, WHITE if fresh else GREY, bold=fresh, anchor="rt", box=True)
         st = self.st
         if st.active:
             cell = st.grid.next_cell()
@@ -699,6 +781,7 @@ class UI:
         self.ui_fps = 0.0
         t0, n = time.time(), 0
         self.worker.start()
+        self.angle.start()
         while not self.quit:
             # Display what the tracker just processed (its downscaled copy, via small_frame): the UI
             # converting and resizing full 16-bit frames itself halved both loops' rates.
@@ -734,6 +817,7 @@ class UI:
             if time.time() - t0 > 1:
                 self.ui_fps = n / (time.time() - t0)
                 t0, n = time.time(), 0
+        self.angle.stop()
         self.worker.stop()  # also stops/saves an active session, on the worker thread
         cv2.destroyAllWindows()
 
@@ -817,6 +901,8 @@ def parse_args(argv=None):
     p.add_argument("--exposure", type=float, default=None,
                    help="camera exposure, ms (default: auto-expose at launch, then lock; keep < ~30 for tracking)")
     p.add_argument("--no-mirror", action="store_true", help="don't flip the camera image left-right")
+    p.add_argument("--no-rotate", action="store_true", help="don't rotate the camera image 180 deg (default rotates "
+                   "so the preview matches the eyepiece)")
     p.add_argument("--bits", type=int, choices=[8, 16], default=16,
                    help="camera bit depth: 16 = no quantization bands on faint samples (~21 fps), 8 = ~41 fps")
     p.add_argument("--level", type=float, default=200,
@@ -918,7 +1004,7 @@ def main(argv=None):
         splash(args, "Opening camera and settling exposure...")
         try:
             src = CameraSource(exposure_ms=args.exposure, gain=args.gain, rgb=not args.bgr, dll_dir=args.dll_dir,
-                               keep_settings=args.keep_settings, mirror=not args.no_mirror, bits=args.bits,
+                               keep_settings=args.keep_settings, mirror=not args.no_mirror, rotate180=not args.no_rotate, bits=args.bits,
                                level=args.level)
         except Exception as e:
             log.exception("camera open failed")

@@ -66,6 +66,24 @@ for whoever works on the code next. **Keep it up to date** (pitfalls, decisions,
   the camera thread, only after the previous frame was taken.
 - Measured, 16-bit, maximised 1920x1017: camera/tracking ~12 fps (64 ms), UI ~13 fps. 8-bit: 15.5.
 
+## Orientation and wafer angle (v0.5)
+
+- Default orientation = mirror + rotate 180 (user: matches the eyepiece) = a single top-bottom flip of
+  the raw image (`orientation()` in sources.py, flips as (fx, fy)). Session meta and
+  `flat_calibrated.json` record `orient`; an older calibration (no field = mirror-only (1, 0)) is
+  flipped on load.
+- angle.py: **projection sharpness** (rotate, sum rows/cols, smooth profiles, sum of squared diffs),
+  coarse 0.5 deg on a half-size copy, then 0.05 deg, then a parabola fit over +/-0.15 deg. ~0.35 s.
+  What failed: (1) gradient-orientation histogram: ~1 deg bias at tracking size (pad corners
+  dominate); (2) projection argmax: a needle spike at exactly 0 deg (no interpolation at 0 + pixel
+  grid / fixed-pattern noise) won on weak-edge tiles -> results of exactly 0.000. Fix: pre-blur,
+  smooth profiles, skip |angle| < 0.03 deg and fit a parabola to the broad real peak.
+  Test: GDS die 4_10 (4-die mask, layer 2) rendered at 1 um/px, rotated, 6 DN contrast + noise:
+  max error 0.05 deg. Real: 9_01 scans gave +0.30 deg (tiles 0.24-0.51); live 4_10 on 2026-12-15
+  gave -20.9 deg (wafer visibly turned ~21 deg clockwise).
+- Live: AngleThread every 2 s on the averaged live view when still; session median at Stop in a
+  background thread (writes `wafer_angle_deg` into session.json).
+
 ## Tracking (tracker.py) — what matters and what failed
 
 - Periodic pads -> phase correlation has one peak per lattice translation. Global max picks the

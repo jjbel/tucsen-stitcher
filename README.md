@@ -72,6 +72,23 @@ and end it. As a safeguard, tucsen-stitcher restores the camera settings it chan
 closes, and `python -m tucsen_stitcher.tucam --reset` sets 8-bit, auto white balance and auto
 exposure by hand.
 
+## Orientation and wafer angle
+
+The camera image is mirrored and rotated 180° so the preview matches the eyepiece
+(`--no-mirror`, `--no-rotate` to change). A flat-field calibration records its orientation and is
+flipped automatically if that changes.
+
+While the stage is still, the live view shows the **wafer angle** (top right), measured from the
+straight edges of the rectangular layout features. It's also logged. Positive means
+counter-clockwise in the preview; to square the wafer, rotate it by the opposite amount. Accuracy
+is about 0.05° on the GDS test renders, and tiles of one scan agree within a few tenths of a degree.
+At Stop, the median over all tiles is logged and saved as `wafer_angle_deg` in `session.json`.
+For any saved image or session:
+
+```powershell
+python -m tucsen_stitcher.angle <image.png | session folder>
+```
+
 ## How it avoids row slips
 
 Each frame's motion is searched only within 0.4 × the pattern pitch of the predicted motion, so a

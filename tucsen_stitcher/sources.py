@@ -8,15 +8,26 @@ import cv2
 import numpy as np
 
 
+def orientation(mirror=True, rotate180=True):
+    """(flip_x, flip_y) applied to the raw camera image."""
+    return (int(bool(mirror) ^ bool(rotate180)), int(bool(rotate180)))
+
+
 class CameraSource:
     """Grabs frames from TUCam on a thread; `latest()` returns the newest (frame, index)."""
 
     def __init__(self, exposure_ms=20.0, gain=None, rgb=True, dll_dir=None, keep_settings=False, mirror=True,
+                 rotate180=True,
                  bits=16, level=200.0):
         """bits: 16 gives real 16-bit data (8-bit spans only ~4 levels across the vignette on a faint
         sample -> visible contour rings when contrast-boosted) at ~21 fps instead of ~41.
         level: after auto exposure, raise/lower exposure so the 99.5th percentile is ~level/255."""
         self.mirror = mirror  # the microscope optics mirror the image; flip so text reads correctly
+        # rotate 180 so the preview matches the eyepiece. Orientation = which raw axes get flipped:
+        # mirror -> x; rotate180 -> x and y. Default (both) = a single top-bottom flip.
+        self.orient = orientation(mirror, rotate180)
+        fx, fy = self.orient
+        self._flip = {(1, 0): 1, (0, 1): 0, (1, 1): -1}.get((fx, fy))
         from .tucam import TUCam, TUIDP_GLOBALGAIN, TUIDC_BITOFDEPTH
 
         self._gain_id = TUIDP_GLOBALGAIN
@@ -96,8 +107,8 @@ class CameraSource:
         """SDK buffer (RGB, mirrored) -> new contiguous BGR array. Two OpenCV passes, which release the
         GIL; the earlier numpy version (copy + [..., ::-1] + flip + ascontiguousarray) made the camera
         thread the bottleneck (~12 fps instead of ~39)."""
-        if self.mirror:
-            out = cv2.flip(img, 1)  # new array
+        if self._flip is not None:
+            out = cv2.flip(img, self._flip)  # new array
             if out.ndim == 2:
                 return cv2.cvtColor(out, cv2.COLOR_GRAY2BGR)
             if self.rgb:
