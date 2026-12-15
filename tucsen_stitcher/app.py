@@ -481,8 +481,15 @@ class UI:
         self.live_src = hasattr(source, "cam")
 
     # actions ---------------------------------------------------------------
+    NEEDS_CAMERA = ("start", "row", "flip", "snap", "calibrate", "exp-", "exp+", "gain-", "gain+", "ae", "wb")
+
     def act(self, name):
         st = self.st
+        if name in self.NEEDS_CAMERA and getattr(self.src, "ready", True) is False:
+            # Keys/clicks that landed in the window before the camera was ready once started a scan
+            # on the blank placeholder frame (2026-12-15). Ignore them until "Camera ready".
+            log.warning(f"camera not ready yet - ignored '{name}' (wait for 'Camera ready' in the log)")
+            return
         if name == "start":
             meta = dict(source=self.args.source, camera=getattr(self.src, "info", lambda: "")())
             self.worker.post("start", meta)
