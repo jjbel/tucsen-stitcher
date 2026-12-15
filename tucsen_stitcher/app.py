@@ -213,6 +213,16 @@ class Stitcher:
         self.tracker.update(small, mosaic_ref=self.ref_crop if self.ref.data is not None else None)
         self._learn_flat(small)
         self.speed_pps = 0.7 * self.speed_pps + 0.3 * (self.tracker.speed / dt)
+        tr = self.tracker
+        step = tr.speed * tr.s  # tracking px moved in this frame
+        if tr.state == Tracker.LOCKED and step > 0.6 * tr.radius:
+            # Faster than ~0.6 search radius per tracked frame: the next frame can alias to a
+            # neighbouring pad row/column. This is what broke the 2026-12-15 scan (row changes).
+            if now - getattr(self, "_fast_logged", 0) > 2.0:
+                self._fast_logged = now
+                log.warning(f"moving too fast: {step / tr.s:.0f} px/frame (limit ~{0.6 * tr.radius / tr.s:.0f}, "
+                            f"~{0.6 * tr.radius / tr.s * max(1.0, 1.0 / dt):.0f} px/s at this frame rate) - "
+                            f"tracking may slip by a pad pitch; slow down")
         if self.tracker.state != Tracker.LOCKED or self.tracker.good_count < 2:
             return
         tol = self.args.tol * min(self.grid.sx, self.grid.sy)
@@ -522,6 +532,12 @@ class UI:
                            self.st.cflat.flat()).reshape(-1, 3)
             lo = np.percentile(s, 0.5, axis=0).astype(np.float32)
             hi = np.percentile(s, 99.5, axis=0).astype(np.float32)
+            mid = 0.5 * (lo + hi)
+            half = np.maximum(0.5 * (hi - lo), 0.06 * np.maximum(mid, 1.0))  # never narrower than +/-6%
+            lo, hi = mid - half, mid + half
+            if self.lut is not None:  # adapt slowly instead of jumping with every view
+                lo = 0.8 * self.lut[0] + 0.2 * lo
+                hi = 0.8 * (self.lut[0] + 255.0 / self.lut[1]) + 0.2 * hi
             k = 255.0 / np.maximum(hi - lo, 1.0)
             x = np.arange(256, dtype=np.float32)[:, None]
             lut8 = np.clip((x - lo) * k + 0.5, 0, 255).astype(np.uint8).reshape(256, 1, 3)
@@ -654,7 +670,7 @@ class UI:
             elif st.tracker.disagree_count >= 10:
                 msg, mcol = "POSSIBLE SLIP - check the stitch", YELLOW
             elif self.too_fast():
-                msg, mcol = "TOO FAST - tracking may slip a row", YELLOW
+                msg, mcol = "TOO FAST - SLOW DOWN (tracking can slip a pad row)", RED
             elif self.args.avg > 1 and st.hold is None and st.grid.nearest_uncaptured(
                     st.tracker.pos, self.args.tol * min(st.grid.sx, st.grid.sy)) is not None:
                 msg, mcol = "on a dot - hold still to capture", YELLOW

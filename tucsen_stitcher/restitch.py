@@ -48,6 +48,49 @@ def prep(img, scale, sigma=6.0):
     return hp / (hp.std() + 1e-6)
 
 
+def register_pairs_wide(session, tiles, fw, fh, pitch, search, min_fine_psr=6.0, log=print):
+    """Pairwise offsets that survive tracking slips: a wide search on lattice-free (blurred) images
+    picks the lattice cell, then a fine restricted search refines (register.pair_offset).
+    Candidate pairs: grid neighbours, plus any pair whose tracked frames overlap."""
+    from .register import pair_offset
+
+    pos = np.array([[t["x"], t["y"]] for t in tiles])
+    cache = {}
+
+    def gray(i):
+        if i not in cache:
+            cache[i] = read_tile(os.path.join(session, tiles[i]["file"])).mean(axis=2)
+            if len(cache) > 8:
+                cache.pop(next(iter(cache)))
+        return cache[i]
+
+    def neighbours(i, j):
+        a, b = tiles[i], tiles[j]
+        if a.get("row") is None or b.get("row") is None:
+            return False
+        return abs(a["row"] - b["row"]) + abs(a["col"] - b["col"]) == 1
+
+    edges = []
+    n = len(tiles)
+    for i in range(n):
+        for j in range(i + 1, n):
+            d = pos[j] - pos[i]
+            ox, oy = fw - abs(d[0]), fh - abs(d[1])
+            if not (neighbours(i, j) or (ox > 0.05 * fw and oy > 0.05 * fh)):
+                continue
+            meas, pc, pf, used = pair_offset(gray(i), gray(j), d, pitch, search=search)
+            # a confident coarse (aperiodic) match fixes the lattice cell, so the fine restricted search
+            # has a single candidate even when its PSR is low (lattice side-peaks inflate the sidelobes)
+            ok = pf >= min_fine_psr or used
+            log(f"  {tiles[i]['file'][6:-4]} -> {tiles[j]['file'][6:-4]}: tracked ({d[0]:6.0f},{d[1]:6.0f}) "
+                f"measured ({meas[0]:6.0f},{meas[1]:6.0f})  coarse {pc:4.1f}{'*' if used else ' '} fine {pf:5.1f}"
+                + ("" if ok else "  (dropped: weak)"))
+            if ok:
+                edges.append((i, j, meas, max(pf, pc if used else 0.0)))
+    log(f"registered {len(edges)} overlapping pairs (* = coarse aperiodic match used)")
+    return edges
+
+
 def register_pairs(session, tiles, fw, fh, reg_scale, radius_full, min_psr, log=print):
     pos = np.array([[t["x"], t["y"]] for t in tiles])
     cache = {}
@@ -92,34 +135,46 @@ def register_pairs(session, tiles, fw, fh, reg_scale, radius_full, min_psr, log=
     return edges
 
 
-def solve(n, edges, init, iters=3, outlier_px=6.0, log=print):
-    pos = init.copy()
+def _lsq(n, active, init, prior_w=0.05):
+    """Weighted least squares: pairwise offsets + a weak prior pulling every tile to its tracked
+    position (tiles with no usable pair keep the live position instead of collapsing to 0)."""
+    m = len(active)
+    A = np.zeros((m + n, n))
+    bx, by, w = np.zeros(m + n), np.zeros(m + n), np.ones(m + n)
+    for k, (i, j, d, psr) in enumerate(active):
+        A[k, j], A[k, i] = 1, -1
+        bx[k], by[k] = d
+        w[k] = min(psr, 40.0)
+    for t in range(n):
+        A[m + t, t] = 1
+        bx[m + t], by[m + t] = init[t]
+        w[m + t] = 1e3 if t == 0 else prior_w
+    sw = np.sqrt(w)[:, None]
+    pos = np.zeros((n, 2))
+    pos[:, 0] = np.linalg.lstsq(A * sw, bx * sw[:, 0], rcond=None)[0]
+    pos[:, 1] = np.linalg.lstsq(A * sw, by * sw[:, 0], rcond=None)[0]
+    return pos
+
+
+def solve(n, edges, init, outlier_px=6.0, log=print):
+    """Global layout from pairwise offsets. Inconsistent pairs are removed one at a time (largest
+    weighted residual first) and the layout re-solved, until every remaining pair agrees within
+    outlier_px. (Dropping everything above the threshold at once failed on a scan with many slipped
+    pairs: it discarded nearly all of them and fell back to the wrong tracked positions.)"""
     active = list(edges)
-    for it in range(iters):
-        # pairwise constraints + a weak prior pulling every tile to its tracked position: tiles with no
-        # registered overlap (faint/empty areas) keep the live position instead of collapsing to 0
-        m = len(active)
-        rows = m + n
-        A = np.zeros((rows, n))
-        bx, by, w = np.zeros(rows), np.zeros(rows), np.ones(rows)
-        for k, (i, j, d, psr) in enumerate(active):
-            A[k, j], A[k, i] = 1, -1
-            bx[k], by[k] = d
-            w[k] = min(psr, 40.0)
-        for t in range(n):
-            A[m + t, t] = 1
-            bx[m + t], by[m + t] = init[t]
-            w[m + t] = 1e3 if t == 0 else 0.05
-        sw = np.sqrt(w)[:, None]
-        pos[:, 0] = np.linalg.lstsq(A * sw, bx * sw[:, 0], rcond=None)[0]
-        pos[:, 1] = np.linalg.lstsq(A * sw, by * sw[:, 0], rcond=None)[0]
-        res = [np.hypot(*(pos[j] - pos[i] - d)) for (i, j, d, _) in active]
-        keep = [e for e, r in zip(active, res) if r <= outlier_px]
-        log(f"solve pass {it + 1}: {len(active)} pairs, max residual {max(res, default=0):.1f}px, dropping {len(active) - len(keep)}")
-        if len(keep) == len(active):
+    pos = _lsq(n, active, init)
+    dropped = 0
+    while active:
+        res = np.array([np.hypot(*(pos[j] - pos[i] - d)) for (i, j, d, _) in active])
+        if res.max() <= outlier_px:
             break
-        active = keep
-    # tiles not connected to anything keep their tracked position (relative to anchor)
+        k = int(np.argmax(res * np.sqrt([min(e[3], 40.0) for e in active])))
+        active.pop(k)
+        dropped += 1
+        pos = _lsq(n, active, init)
+    res = [np.hypot(*(pos[j] - pos[i] - d)) for (i, j, d, _) in active]
+    log(f"solve: kept {len(active)} of {len(edges)} pairs (dropped {dropped} inconsistent), "
+        f"max residual {max(res, default=0):.1f}px")
     return pos
 
 
@@ -243,6 +298,11 @@ def main(argv=None):
                    help="max correction vs tracked offset, full px (default 0.4 x pattern pitch)")
     p.add_argument("--min-psr", type=float, default=8.0)
     p.add_argument("--no-refine", action="store_true", help="use tracked positions as-is")
+    p.add_argument("--search", type=float, default=700,
+                   help="max correction of the tracked offset between neighbours, full px (wide registration)")
+    p.add_argument("--wide", action="store_true",
+                   help="experimental: wide search on lattice-free images to undo tracking slips. Can lock onto "
+                        "larger repeated structure (device rows, pad groups) - check the result")
     p.add_argument("--no-flat", action="store_true", help="don't flat-field correct the tiles")
     p.add_argument("--flat", choices=["auto", "calibrated", "tiles"], default="auto",
                    help="auto: the session's calibrated flat, else ../flat_calibrated.npy, else the session's "
@@ -269,7 +329,14 @@ def main(argv=None):
                 pitch = estimate_pitch(small, cv2.createHanningWindow(small.shape[::-1], cv2.CV_32F))
                 radius = 0.4 * pitch / 0.25 if pitch else 0.05 * fw
         print(f"search radius {radius:.0f} px around tracked offsets")
-        edges = register_pairs(a.session, tiles, fw, fh, a.reg_scale, radius, a.min_psr)
+        pitch = None
+        pt, ts = meta.get("pitch_track_px"), meta.get("track_scale")
+        if pt and ts:
+            pitch = pt / ts
+        if not a.wide:
+            edges = register_pairs(a.session, tiles, fw, fh, a.reg_scale, radius, a.min_psr)
+        else:
+            edges = register_pairs_wide(a.session, tiles, fw, fh, pitch, a.search)
         if edges:
             pos = solve(len(tiles), edges, init)
             moved = np.hypot(*(pos - init - (pos[0] - init[0])).T)

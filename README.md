@@ -105,6 +105,11 @@ the unmeasured axis. Stationary sensor patterns are subtracted. Every frame is a
 against the tiles already captured. Moving steadily is fine; sudden jerks larger than about 0.4
 pitch per frame are not, and the UI warns **TOO FAST**.
 
+**Speed limit:** per tracked frame the view must not move more than about 0.6 × the search radius
+(about 0.25 × the pattern pitch). At about 11 tracked fps and a 212 px pitch, that's roughly
+900 px/s, so a row change of about 1400 px should take 2 s or more. Beyond that, tracking can
+slip by a whole pad pitch. The UI shows a red **TOO FAST - SLOW DOWN** and the log records it.
+
 ## Simulator
 
 `python -m tucsen_stitcher --source sim --sim-image big.png [--autopilot]` pans a fake camera over

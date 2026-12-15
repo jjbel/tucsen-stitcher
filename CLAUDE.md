@@ -107,6 +107,28 @@ for whoever works on the code next. **Keep it up to date** (pitfalls, decisions,
 - Bash-tool pitfall: long inline `python - <<'EOF'` heredocs broke on quoting and turned `\n` escapes
   into real newlines inside f-strings; write the edit script to the scratchpad and run it instead.
 
+## Failed 2x5 scan of die 4_10 (2026-12-15, session 20261215-134136)
+
+- Saved tiles were fine in brightness (means 155-181, nothing saturated). The "washed out" look was
+  the display stretch: it followed the live frame's percentiles, so a mostly empty view collapsed
+  the range and blew out the whole stitch preview. Now it adapts slowly (EMA 0.2 per update) and
+  never narrower than +/-6% of the level. The flat orientation was checked and is right (rotate-180
+  of the stored flat gives the lowest residual shading).
+- Positions were wrong: vertical row changes were mis-tracked. Evidence: a particle's position in
+  the overlap strips, the right-edge pad cluster repeating in 3 rows, the die's straight right edge
+  stepping left per row, die height ~1100 px too tall vs the GDS (5.21 mm). Cause: almost certainly
+  moving faster than ~0.6 search radius per tracked frame (radius 85 px at 11 fps ~ 900 px/s) during
+  the 1434 px row changes. Only a yellow hint existed. Now: red "TOO FAST - SLOW DOWN" + a logged
+  warning (rate-limited) so slips leave a trace.
+- Tried to repair offline with register.py (wide search on lattice-blurred images, sigma pitch/2,
+  then fine): it locked onto *larger* repeated structure (right device block rows ~297 px apart,
+  4-pad groups), giving -258..-339 px "corrections" that contradicted strong fine matches (scratch,
+  psr 118). Kept as `restitch --wide` (experimental, off by default). Don't trust it on this die.
+- restitch solve: removing all pairs above the residual threshold at once discarded 8/9 pairs on this
+  scan; it now drops the worst (weighted) pair one at a time and re-solves.
+- Real fix still open: absolute registration of tiles against the GDS layout (unique positions at
+  every scale), live and in restitch.
+
 ## Tracking (tracker.py) — what matters and what failed
 
 - Periodic pads -> phase correlation has one peak per lattice translation. Global max picks the
